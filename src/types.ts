@@ -1,4 +1,4 @@
-export const PROVIDER_ID = "antigravity-bridge";
+export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity (ACP)";
 export const API_ID = "antigravity-acp" as const;
 export const ANCHOR_ENTRY_TYPE = "antigravity-bridge:anchor";

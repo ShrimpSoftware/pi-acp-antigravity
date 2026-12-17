@@ -1,6 +1,6 @@
 {
   "name": "pi-acp-antigravity",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Zero-dependency, ToS-compliant Hybrid ACP bridge connecting Pi (terminal TUI and RPC UIs) to Google Antigravity (agy) with native mirror tool rendering, buffered MCP bridging, and zero thinking-stream pollution.",
   "homepage": "https://shrimp.software",
   "repository": {

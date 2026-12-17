@@ -2,6 +2,11 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.3] - 2026-12-17
+
+### Changed
+- Model provider namespace changed from `antigravity-bridge` to `antigravity`, so models now appear as `antigravity/<model>` (e.g. `antigravity/gemini-4-neon`) in the model picker and status line.
+
 ## [0.1.2] - 2026-12-17
 
 ### Fixed
