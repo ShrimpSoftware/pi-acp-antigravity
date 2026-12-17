@@ -5,13 +5,49 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
+    name: Typecheck, Build, Test & Pack
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun run build
       - run: bun run test
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
+
+  node-esm-smoke:
+    name: Node ${{ matrix.node }} ESM Smoke
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Verify dist/index.js loads cleanly in Node ${{ matrix.node }}
+        run: >
+          node -e "import('./dist/index.js').then(m => {
+            if (typeof m.default !== 'function') process.exit(1);
+            if (!m.BridgeSessionManager || !m.HybridMcpServer) process.exit(1);
+            console.log('Node ESM load OK:', Object.keys(m).length, 'exports');
+          })"
