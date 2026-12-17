@@ -1,0 +1,76 @@
+{
+  "name": "pi-acp-antigravity",
+  "version": "0.1.0",
+  "description": "Zero-dependency, ToS-compliant Hybrid ACP bridge connecting Pi (terminal TUI and RPC UIs) to Google Antigravity (agy) with native mirror tool rendering, buffered MCP bridging, and zero thinking-stream pollution.",
+  "homepage": "https://shrimp.software",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ShrimpSoftware/pi-acp-antigravity.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ShrimpSoftware/pi-acp-antigravity/issues"
+  },
+  "author": {
+    "name": "ShrimpSoftware",
+    "url": "https://shrimp.software"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "keywords": [
+    "pi",
+    "pi-extension",
+    "pi-provider",
+    "pi-rpc",
+    "antigravity",
+    "google-antigravity",
+    "agy",
+    "acp",
+    "mcp"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test test/unit test/integration test/regression",
+    "test:live": "PI_AGY_LIVE_TEST=1 bun test test/live",
+    "test:all": "bun test",
+    "prepublishOnly": "bun run typecheck && bun run build && bun run test",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=1.6.0",
+    "@earendil-works/pi-coding-agent": ">=1.6.0",
+    "@earendil-works/pi-tui": ">=1.6.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

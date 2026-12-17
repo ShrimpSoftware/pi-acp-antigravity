@@ -1,0 +1,780 @@
+import {
+  getCurrentTools,
+  type Api,
+  type AssistantMessageEventStream,
+  type Context,
+  type Model,
+  type SimpleStreamOptions,
+  type Tool,
+} from "@earendil-works/pi-ai";
+import { AcpClient, type AcpClientHandlers } from "../acp/client.js";
+import { buildAgyAcpArgs, spawnAgyAcpProcess, type ManagedAcpProcess } from "../acp/process.js";
+import type {
+  AcpInitializeResult,
+  AcpSessionStateResult,
+  AcpTierInfo,
+} from "../acp/protocol.js";
+import {
+  buildPiModelsFromAcpSession,
+  fallbackCatalogModels,
+  resolveAcpThoughtLevel,
+} from "../catalog/models.js";
+import { QuotaCache } from "../catalog/quota.js";
+import type { BridgeLogger } from "../diagnostics/logger.js";
+import { classifyHybridTools, type ClassifiedBridgeCatalog } from "../mcp/classifier.js";
+import { HybridMcpServer } from "../mcp/server.js";
+import { extractContextTail, mergeUserMessagesToAcpBlocks } from "../stream/prompt-blocks.js";
+import { PiEventWriter } from "../stream/writer.js";
+import { MirrorRegistry } from "../tools/mirror-registry.js";
+import type { TasksWidgetController } from "../tools/tasks-widget.js";
+import {
+  BridgeError,
+  type AgyExecutionMode,
+  type BridgeConfig,
+  type SessionAnchor,
+} from "../types.js";
+import {
+  checkHistoryDivergence,
+  findLatestAcpSessionIdFromMessages,
+  fingerprintMessages,
+} from "./anchor.js";
+import { TurnCoordinator } from "./coordinator.js";
+import { evaluateStreamPolicy, type StreamKind } from "./policy.js";
+
+export interface AcpTransportFactoryResult {
+  client: AcpClient;
+  process?: ManagedAcpProcess;
+  dispose: () => Promise<void>;
+}
+
+export type AcpTransportFactory = (options: {
+  cwd: string;
+  config: BridgeConfig;
+  logger: BridgeLogger;
+  handlers: AcpClientHandlers;
+  onStderrLine?: (line: string) => void;
+}) => AcpTransportFactoryResult;
+
+export interface SessionBinding {
+  readonly key: string;
+  readonly cwd: string;
+  readonly transport: AcpTransportFactoryResult;
+  readonly client: AcpClient;
+  readonly mcpServer?: HybridMcpServer;
+  readonly mirrorRegistry: MirrorRegistry;
+  readonly coordinator: TurnCoordinator;
+  acpSessionId: string;
+  modelId: string;
+  thoughtLevel?: string;
+  mode: AgyExecutionMode;
+  mcpFingerprint: string;
+  lastActiveAt: number;
+  anchor?: SessionAnchor;
+  lastCatalog?: ClassifiedBridgeCatalog;
+  dead: boolean;
+}
+
+export interface BridgeSessionManagerOptions {
+  config: BridgeConfig;
+  logger: BridgeLogger;
+  tasksWidget?: TasksWidgetController;
+  transportFactory?: AcpTransportFactory;
+  onAnchorUpdate?: (anchor: SessionAnchor) => void;
+  getPersistedAnchor?: () => SessionAnchor | undefined;
+  getWorkingDirectory?: () => string;
+}
+
+function defaultTransportFactory(options: {
+  cwd: string;
+  config: BridgeConfig;
+  logger: BridgeLogger;
+  handlers: AcpClientHandlers;
+  onStderrLine?: (line: string) => void;
+}): AcpTransportFactoryResult {
+  const args = buildAgyAcpArgs(options.config);
+  const managed = spawnAgyAcpProcess({
+    bin: options.config.agyBin,
+    args,
+    cwd: options.cwd,
+    logger: options.logger,
+    onStderrLine: options.onStderrLine,
+  });
+  const client = new AcpClient({
+    input: managed.child.stdout,
+    output: managed.child.stdin,
+    maxFrameBytes: options.config.maxFrameBytes,
+    logger: options.logger,
+    handlers: options.handlers,
+  });
+  return {
+    client,
+    process: managed,
+    dispose: async () => {
+      client.close();
+      await managed.terminate();
+    },
+  };
+}
+
+/**
+ * Manages warm `agy acp --process-per-session` worker bindings, dynamic model catalog
+ * discovery, native `session/resume` & `session/fork` with mandatory config re-sync,
+ * Hybrid loopback MCP lifecycle, and 30m idle worker cleanup.
+ */
+export class BridgeSessionManager {
+  private readonly bindings = new Map<string, SessionBinding>();
+  private readonly contextWindowByModel = new Map<string, number>();
+  private readonly transportFactory: AcpTransportFactory;
+  private readonly quotaCache: QuotaCache;
+  private models: Model<Api>[] = fallbackCatalogModels();
+  private tierInfo?: AcpTierInfo;
+  private lastInitInfo?: AcpInitializeResult;
+  private currentMode: AgyExecutionMode;
+  private idleTimer?: ReturnType<typeof setInterval>;
+
+  private activeConfig: BridgeConfig;
+
+  constructor(private readonly options: BridgeSessionManagerOptions) {
+    this.activeConfig = options.config;
+    this.transportFactory = options.transportFactory ?? defaultTransportFactory;
+    this.currentMode = options.config.mode;
+    this.quotaCache = new QuotaCache(options.config.agyBin);
+    this.startIdleReaper();
+  }
+
+  get config(): BridgeConfig {
+    return this.activeConfig;
+  }
+
+  updateConfig(nextConfig: BridgeConfig): void {
+    this.activeConfig = nextConfig;
+    this.currentMode = nextConfig.mode;
+    this.options.logger.reconfigure({
+      debug: nextConfig.debug,
+      logDir: nextConfig.logDir,
+    });
+  }
+
+  async restartWorkers(): Promise<number> {
+    const keys = [...this.bindings.keys()];
+    await Promise.allSettled(keys.map((key) => this.dropBinding(key)));
+    return keys.length;
+  }
+
+  get logger(): BridgeLogger {
+    return this.options.logger;
+  }
+
+  get quota(): QuotaCache {
+    return this.quotaCache;
+  }
+
+  get mode(): AgyExecutionMode {
+    return this.currentMode;
+  }
+
+  get tier(): AcpTierInfo | undefined {
+    return this.tierInfo;
+  }
+
+  get initializeInfo(): AcpInitializeResult | undefined {
+    return this.lastInitInfo;
+  }
+
+  getModels(): readonly Model<Api>[] {
+    return this.models;
+  }
+
+  setCachedModels(models: readonly Model<Api>[]): void {
+    if (models.length > 0) {
+      this.models = [...models];
+    }
+  }
+
+  getActiveBinding(sessionKey?: string): SessionBinding | undefined {
+    if (sessionKey) return this.bindings.get(sessionKey);
+    // Return the most recently active binding
+    let best: SessionBinding | undefined;
+    for (const b of this.bindings.values()) {
+      if (!b.dead && (!best || b.lastActiveAt > best.lastActiveAt)) {
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  listBindings(): readonly SessionBinding[] {
+    return [...this.bindings.values()];
+  }
+
+  getMirrorRegistryForActiveTurn(): MirrorRegistry {
+    const active = this.getActiveBinding();
+    if (active) return active.mirrorRegistry;
+    return new MirrorRegistry(this.activeConfig.maxMirrorOutputBytes);
+  }
+
+  /**
+   * Probes `agy acp --process-per-session` once to refresh the live model catalog,
+   * exact per-model `thinkingLevelMap`, and account tier, then cleanly closes the probe session.
+   */
+  async refreshCatalog(signal?: AbortSignal): Promise<Model<Api>[]> {
+    const cwd = this.options.getWorkingDirectory?.() ?? process.cwd();
+    const transport = this.transportFactory({
+      cwd,
+      config: this.activeConfig,
+      logger: this.options.logger,
+      handlers: {},
+    });
+
+    try {
+      const init = await transport.client.initialize(
+        { name: "pi-acp-antigravity", version: "0.1.0" },
+        signal,
+      );
+      this.lastInitInfo = init;
+
+      const session = await transport.client.sessionNew({ cwd, mcpServers: [] }, signal);
+      this.captureSessionMetadata(session);
+
+      try {
+        await transport.client.sessionClose({ sessionId: session.sessionId }, signal);
+      } catch {
+        // ignore close errors on ephemeral probe
+      }
+
+      const discovered = buildPiModelsFromAcpSession(session, this.contextWindowByModel);
+      if (discovered.length > 0) {
+        this.models = discovered;
+      }
+      return this.models;
+    } finally {
+      await transport.dispose();
+    }
+  }
+
+  /**
+   * Changes the active execution mode (`default`, `accept-edits`, `auto`, `plan`)
+   * and live-syncs any warm ACP sessions via `session/set_config_option`.
+   */
+  async setMode(mode: AgyExecutionMode): Promise<void> {
+    this.currentMode = mode;
+    await Promise.allSettled(
+      [...this.bindings.values()]
+        .filter((b) => !b.dead)
+        .map(async (binding) => {
+          await binding.client.setConfigOption({
+            sessionId: binding.acpSessionId,
+            configId: "mode",
+            value: mode,
+          });
+          binding.mode = mode;
+        }),
+    );
+  }
+
+  /**
+   * Forks the warm ACP session natively using `session/fork` (verified supported on agy 1.5.32)
+   * and immediately re-syncs `model`, `thought_level`, and `mode` (fixing agy's fork reset quirk).
+   */
+  async forkSession(
+    sourceKey: string,
+    newKey: string,
+    signal?: AbortSignal,
+  ): Promise<SessionAnchor | undefined> {
+    const source = this.bindings.get(sourceKey);
+    if (!source || source.dead) return undefined;
+
+    const mcpServers = source.mcpServer ? [source.mcpServer.toAcpServerConfig()] : [];
+    const forked = await source.client.sessionFork(
+      {
+        sessionId: source.acpSessionId,
+        cwd: source.cwd,
+        mcpServers,
+      },
+      signal,
+    );
+
+    // Mandatory post-fork config re-sync (agy 1.5.32 resets fork defaults to gemini-4-neon/high/default)
+    await this.syncSessionConfig(
+      source.client,
+      forked.sessionId,
+      source.modelId,
+      source.thoughtLevel,
+      source.mode,
+      signal,
+    );
+
+    const forkedAnchor: SessionAnchor = {
+      version: 1,
+      acpSessionId: forked.sessionId,
+      cwd: source.cwd,
+      modelId: source.modelId,
+      ...(source.thoughtLevel ? { thoughtLevel: source.thoughtLevel } : {}),
+      mode: source.mode,
+      turnCount: source.anchor?.turnCount ?? 0,
+      lastMessageFingerprint: source.anchor?.lastMessageFingerprint ?? "",
+      mcpFingerprint: source.mcpFingerprint,
+      updatedAt: Date.now(),
+    };
+
+    // Update source binding or hand off anchor for the new Pi branch
+    if (newKey === sourceKey) {
+      source.acpSessionId = forked.sessionId;
+      source.anchor = forkedAnchor;
+    }
+
+    this.options.onAnchorUpdate?.(forkedAnchor);
+    return forkedAnchor;
+  }
+
+  /**
+   * Main Pi provider `streamSimple` implementation.
+   */
+  stream(
+    model: Model<Api>,
+    context: Context,
+    options?: SimpleStreamOptions & { streamKind?: StreamKind },
+  ): AssistantMessageEventStream {
+    const desiredThought = resolveAcpThoughtLevel(model, options?.reasoning);
+    const writer = new PiEventWriter({
+      model,
+      providerThinkingLevel: desiredThought,
+    });
+
+    const policy = evaluateStreamPolicy(options);
+    if (!policy.allowed) {
+      queueMicrotask(() => {
+        writer.fail(policy.error!, false);
+      });
+      return writer.stream;
+    }
+
+    void this.driveStream(writer, model, context, options, desiredThought).catch((err) => {
+      if (!writer.isFinished) {
+        const isAbort =
+          options?.signal?.aborted === true ||
+          (err instanceof BridgeError && err.code === "aborted");
+        writer.fail(err, isAbort);
+      }
+    });
+
+    return writer.stream;
+  }
+
+  async dropBinding(key: string): Promise<void> {
+    const binding = this.bindings.get(key);
+    if (!binding) return;
+    this.bindings.delete(key);
+    binding.dead = true;
+    binding.coordinator.dispose();
+    try {
+      if (!binding.client.isClosed) {
+        await Promise.race([
+          binding.client.sessionClose({ sessionId: binding.acpSessionId }).catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 1000).unref?.()),
+        ]);
+      }
+    } catch {
+      // ignore close errors
+    }
+    await Promise.allSettled([
+      binding.mcpServer?.close() ?? Promise.resolve(),
+      binding.transport.dispose(),
+    ]);
+  }
+
+  async releaseIdleBindings(nowMs = Date.now()): Promise<number> {
+    let released = 0;
+    for (const [key, binding] of [...this.bindings]) {
+      if (binding.dead) {
+        await this.dropBinding(key);
+        released += 1;
+        continue;
+      }
+      if (binding.coordinator.isTurnActive) continue;
+      if (this.options.tasksWidget?.hasActiveBackgroundWork()) continue;
+      if (nowMs - binding.lastActiveAt >= this.activeConfig.idleReleaseMs) {
+        this.options.logger.info("session.idle_release", `Releasing idle worker for ${key}`);
+        await this.dropBinding(key);
+        released += 1;
+      }
+    }
+    return released;
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    await Promise.allSettled([...this.bindings.keys()].map((key) => this.dropBinding(key)));
+  }
+
+  private async driveStream(
+    writer: PiEventWriter,
+    model: Model<Api>,
+    context: Context,
+    options: (SimpleStreamOptions & { streamKind?: StreamKind }) | undefined,
+    desiredThought: string | undefined,
+  ): Promise<void> {
+    const signal = options?.signal;
+    const sessionKey = options?.sessionId ?? "default";
+    const cwd = this.options.getWorkingDirectory?.() ?? process.cwd();
+    const tail = extractContextTail(context.messages);
+
+    // 1. Continuation of an active or buffered in-flight turn (tool results or mid-turn steering!)
+    const existing = this.bindings.get(sessionKey);
+    if (existing && !existing.dead && existing.coordinator.hasPendingContinuation) {
+      existing.lastActiveAt = Date.now();
+      const steeringBlocks =
+        tail.trailingUsers.length > 0 ? mergeUserMessagesToAcpBlocks(tail.trailingUsers) : [];
+      existing.coordinator.continueSlice(writer, tail.toolResults, steeringBlocks, signal);
+      this.commitAnchorOnSliceFinish(existing, writer, context.messages);
+      return;
+    }
+
+    // 2. Starting a new turn: verify there is user input to send
+    if (tail.trailingUsers.length === 0) {
+      writer.fail(
+        new BridgeError("protocol_error", "No user prompt found in Pi context to send to Antigravity."),
+        false,
+      );
+      return;
+    }
+
+    // 3. Classify Pi tools for Hybrid (`1A`) MCP bridging
+    const piTools = extractPiTools(context);
+    const classified = this.activeConfig.hybridMcp
+      ? classifyHybridTools(piTools, {
+          extraExclude: this.activeConfig.mcpExcludeTools,
+          includeOnly: this.activeConfig.mcpIncludeOnlyTools,
+        })
+      : { bridged: [], excludedNative: [], omissions: [], fingerprint: "disabled" };
+
+    // 4. Divergence check against persisted or in-memory anchor
+    const persistedAnchor = existing?.anchor ?? this.options.getPersistedAnchor?.();
+    const divergence = checkHistoryDivergence(context.messages, persistedAnchor);
+    if (divergence.status === "diverged") {
+      writer.fail(new BridgeError("session_diverged", divergence.reason, { retryable: false }), false);
+      return;
+    }
+
+    // 5. Ensure warm worker + ACP session (create or resume)
+    const resumeSessionId =
+      existing && !existing.dead
+        ? existing.acpSessionId
+        : persistedAnchor?.acpSessionId ?? findLatestAcpSessionIdFromMessages(context.messages);
+
+    const binding = await this.ensureBinding({
+      key: sessionKey,
+      cwd,
+      modelId: model.id,
+      thoughtLevel: desiredThought,
+      classified,
+      resumeSessionId,
+      signal,
+    });
+
+    binding.lastActiveAt = Date.now();
+    binding.lastCatalog = classified;
+
+    // 6. Sync model, thinking level, and mode if changed
+    await this.syncBindingConfigIfNeeded(binding, model.id, desiredThought, this.currentMode, signal);
+
+    // 7. Start the ACP turn with ONLY the new user message blocks (text + images, zero replay!)
+    const promptBlocks = mergeUserMessagesToAcpBlocks(tail.trailingUsers);
+
+    binding.coordinator.startTurn(writer, promptBlocks, signal);
+    this.commitAnchorOnSliceFinish(binding, writer, context.messages);
+  }
+
+  private commitAnchorOnSliceFinish(
+    binding: SessionBinding,
+    writer: PiEventWriter,
+    messagesSnapshot: Context["messages"],
+  ): void {
+    void writer.stream.result().then((finalMsg) => {
+      if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return;
+      const committedMessages = [...messagesSnapshot, finalMsg];
+      const anchor: SessionAnchor = {
+        version: 1,
+        acpSessionId: binding.acpSessionId,
+        cwd: binding.cwd,
+        modelId: binding.modelId,
+        ...(binding.thoughtLevel ? { thoughtLevel: binding.thoughtLevel } : {}),
+        mode: binding.mode,
+        turnCount: binding.coordinator.currentTurnNumber,
+        lastMessageFingerprint: fingerprintMessages(committedMessages),
+        mcpFingerprint: binding.mcpFingerprint,
+        updatedAt: Date.now(),
+      };
+      binding.anchor = anchor;
+      this.options.onAnchorUpdate?.(anchor);
+    });
+  }
+
+  private async ensureBinding(params: {
+    key: string;
+    cwd: string;
+    modelId: string;
+    thoughtLevel?: string;
+    classified: ClassifiedBridgeCatalog;
+    resumeSessionId?: string;
+    signal?: AbortSignal;
+  }): Promise<SessionBinding> {
+    const existing = this.bindings.get(params.key);
+    if (existing && !existing.dead && !existing.client.isClosed) {
+      // Keep loopback MCP tool catalog synced cleanly
+      if (existing.mcpServer && existing.mcpFingerprint !== params.classified.fingerprint) {
+        existing.mcpServer.setTools(params.classified.bridged);
+        existing.mcpFingerprint = params.classified.fingerprint;
+      }
+      return existing;
+    }
+
+    if (existing) {
+      await this.dropBinding(params.key);
+    }
+
+    // Start per-binding loopback Hybrid MCP server if enabled
+    let mcpServer: HybridMcpServer | undefined;
+    let coordinatorRef: TurnCoordinator | undefined;
+
+    if (this.activeConfig.hybridMcp) {
+      mcpServer = new HybridMcpServer({
+        preDetachMs: this.activeConfig.mcpPreDetachMs,
+        progressIntervalMs: this.activeConfig.mcpProgressIntervalMs,
+        logger: this.options.logger,
+        onToolCall: (invocation) => {
+          if (!coordinatorRef) {
+            return Promise.resolve({
+              content: [{ type: "text", text: "Bridge coordinator is not ready yet." }],
+              isError: true,
+            });
+          }
+          return coordinatorRef.handleMcpToolCall(invocation);
+        },
+      });
+      mcpServer.setTools(params.classified.bridged);
+      await mcpServer.start();
+    }
+
+    const mirrorRegistry = new MirrorRegistry(this.activeConfig.maxMirrorOutputBytes);
+    let bindingRef: SessionBinding | undefined;
+
+    const transport = this.transportFactory({
+      cwd: params.cwd,
+      config: this.activeConfig,
+      logger: this.options.logger,
+      onStderrLine: (line) => {
+        coordinatorRef?.inspectStderrLine(line);
+      },
+      handlers: {
+        onSessionUpdate: (note) => {
+          this.handleSessionUpdateMeta(note);
+          coordinatorRef?.handleSessionUpdate(note);
+        },
+        onRequestPermission: (req) => {
+          if (!coordinatorRef) return { outcome: { outcome: "cancelled" } };
+          return coordinatorRef.handlePermissionRequest(req);
+        },
+        onCreateElicitation: (req) => {
+          if (!coordinatorRef) return { action: "cancel" };
+          return coordinatorRef.handleElicitationRequest(req);
+        },
+        onClose: (err) => {
+          if (bindingRef) {
+            bindingRef.dead = true;
+            if (err) {
+              this.options.logger.warn("acp.worker_closed", err.message, { key: params.key });
+            }
+          }
+        },
+      },
+    });
+
+    try {
+      const init = await transport.client.initialize(
+        { name: "pi-acp-antigravity", version: "0.1.0" },
+        params.signal,
+      );
+      this.lastInitInfo = init;
+
+      const mcpServers = mcpServer ? [mcpServer.toAcpServerConfig()] : [];
+      let sessionState: AcpSessionStateResult;
+
+      if (params.resumeSessionId) {
+        try {
+          sessionState = await transport.client.sessionResume(
+            { sessionId: params.resumeSessionId, cwd: params.cwd, mcpServers },
+            params.signal,
+          );
+        } catch (err) {
+          this.options.logger.warn(
+            "acp.resume_failed_fallback_new",
+            `session/resume failed for ${params.resumeSessionId}; opening fresh session`,
+            { error: err instanceof Error ? err.message : String(err) },
+          );
+          sessionState = await transport.client.sessionNew(
+            { cwd: params.cwd, mcpServers },
+            params.signal,
+          );
+        }
+      } else {
+        sessionState = await transport.client.sessionNew(
+          { cwd: params.cwd, mcpServers },
+          params.signal,
+        );
+      }
+
+      this.captureSessionMetadata(sessionState);
+
+      // Sync desired model, thought_level, and mode immediately
+      await this.syncSessionConfig(
+        transport.client,
+        sessionState.sessionId,
+        params.modelId,
+        params.thoughtLevel,
+        this.currentMode,
+        params.signal,
+      );
+
+      coordinatorRef = new TurnCoordinator({
+        acpSessionId: sessionState.sessionId,
+        client: transport.client,
+        mirrorRegistry,
+        mcpServer,
+        tasksWidget: this.options.tasksWidget,
+        logger: this.options.logger,
+        toolBatchDebounceMs: this.activeConfig.toolBatchDebounceMs,
+        toolBatchMaxMs: this.activeConfig.toolBatchMaxMs,
+        watchdogIdleMs: this.activeConfig.watchdogIdleMs,
+        watchdogBusyMs: this.activeConfig.watchdogBusyMs,
+        onUsageUpdate: (_used, size) => {
+          if (typeof size === "number" && size > 0 && bindingRef) {
+            this.contextWindowByModel.set(bindingRef.modelId, size);
+          }
+        },
+      });
+
+      const binding: SessionBinding = {
+        key: params.key,
+        cwd: params.cwd,
+        transport,
+        client: transport.client,
+        mcpServer,
+        mirrorRegistry,
+        coordinator: coordinatorRef,
+        acpSessionId: sessionState.sessionId,
+        modelId: params.modelId,
+        thoughtLevel: params.thoughtLevel,
+        mode: this.currentMode,
+        mcpFingerprint: params.classified.fingerprint,
+        lastActiveAt: Date.now(),
+        lastCatalog: params.classified,
+        dead: false,
+      };
+      bindingRef = binding;
+      this.bindings.set(params.key, binding);
+      return binding;
+    } catch (err) {
+      await Promise.allSettled([
+        mcpServer?.close() ?? Promise.resolve(),
+        transport.dispose(),
+      ]);
+      throw err;
+    }
+  }
+
+  private async syncBindingConfigIfNeeded(
+    binding: SessionBinding,
+    modelId: string,
+    thoughtLevel: string | undefined,
+    mode: AgyExecutionMode,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (binding.modelId !== modelId) {
+      await binding.client.setConfigOption(
+        { sessionId: binding.acpSessionId, configId: "model", value: modelId },
+        signal,
+      );
+      binding.modelId = modelId;
+      // Model switch may reset thought_level on the server; always re-apply thought_level right after
+      if (thoughtLevel) {
+        await binding.client.setConfigOption(
+          { sessionId: binding.acpSessionId, configId: "thought_level", value: thoughtLevel },
+          signal,
+        );
+        binding.thoughtLevel = thoughtLevel;
+      }
+    } else if (thoughtLevel && binding.thoughtLevel !== thoughtLevel) {
+      await binding.client.setConfigOption(
+        { sessionId: binding.acpSessionId, configId: "thought_level", value: thoughtLevel },
+        signal,
+      );
+      binding.thoughtLevel = thoughtLevel;
+    }
+
+    if (binding.mode !== mode) {
+      await binding.client.setConfigOption(
+        { sessionId: binding.acpSessionId, configId: "mode", value: mode },
+        signal,
+      );
+      binding.mode = mode;
+    }
+  }
+
+  private async syncSessionConfig(
+    client: AcpClient,
+    sessionId: string,
+    modelId: string,
+    thoughtLevel: string | undefined,
+    mode: AgyExecutionMode,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (modelId) {
+      await client.setConfigOption({ sessionId, configId: "model", value: modelId }, signal);
+    }
+    if (thoughtLevel) {
+      await client
+        .setConfigOption({ sessionId, configId: "thought_level", value: thoughtLevel }, signal)
+        .catch(() => {
+          // Orchestrator models have no thought_level config option; tolerate cleanly.
+        });
+    }
+    await client.setConfigOption({ sessionId, configId: "mode", value: mode }, signal);
+  }
+
+  private captureSessionMetadata(state: AcpSessionStateResult): void {
+    if (state._meta?.antigravity?.tier) {
+      this.tierInfo = state._meta.antigravity.tier;
+    }
+  }
+
+  private handleSessionUpdateMeta(note: { update: { sessionUpdate: string; used?: number; size?: number } }): void {
+    if (note.update.sessionUpdate === "usage_update" && typeof note.update.size === "number") {
+      const active = this.getActiveBinding();
+      if (active) {
+        this.contextWindowByModel.set(active.modelId, note.update.size);
+      }
+    }
+  }
+
+  private startIdleReaper(): void {
+    const interval = Math.min(60_000, Math.max(5_000, Math.floor(this.activeConfig.idleReleaseMs / 4)));
+    this.idleTimer = setInterval(() => {
+      void this.releaseIdleBindings();
+    }, interval);
+    this.idleTimer.unref?.();
+  }
+}
+
+function extractPiTools(context: Context): Tool[] {
+  try {
+    const fromTranscript = getCurrentTools(context.messages);
+    if (fromTranscript.length > 0) return fromTranscript;
+  } catch {
+    // Fallback if caller passed a legacy Context
+  }
+  return context.tools ? [...context.tools] : [];
+}
