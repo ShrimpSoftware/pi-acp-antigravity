@@ -29,6 +29,7 @@ import { MirrorRegistry } from "../tools/mirror-registry.js";
 import type { TasksWidgetController } from "../tools/tasks-widget.js";
 import {
   BridgeError,
+  CURRENT_ANCHOR_VERSION,
   type AgyExecutionMode,
   type BridgeConfig,
   type SessionAnchor,
@@ -305,13 +306,15 @@ export class BridgeSessionManager {
     );
 
     const forkedAnchor: SessionAnchor = {
-      version: 1,
+      version: CURRENT_ANCHOR_VERSION,
       acpSessionId: forked.sessionId,
+      forkedFromSessionId: source.acpSessionId,
       cwd: source.cwd,
       modelId: source.modelId,
       ...(source.thoughtLevel ? { thoughtLevel: source.thoughtLevel } : {}),
       mode: source.mode,
       turnCount: source.anchor?.turnCount ?? 0,
+      ...(source.anchor?.lastResponseId ? { lastResponseId: source.anchor.lastResponseId } : {}),
       lastMessageFingerprint: source.anchor?.lastMessageFingerprint ?? "",
       mcpFingerprint: source.mcpFingerprint,
       updatedAt: Date.now(),
@@ -320,6 +323,7 @@ export class BridgeSessionManager {
     // Update source binding or hand off anchor for the new Pi branch
     if (newKey === sourceKey) {
       source.acpSessionId = forked.sessionId;
+      source.coordinator.setAcpSessionId(forked.sessionId);
       source.anchor = forkedAnchor;
     }
 
@@ -429,7 +433,7 @@ export class BridgeSessionManager {
       const steeringBlocks =
         tail.trailingUsers.length > 0 ? mergeUserMessagesToAcpBlocks(tail.trailingUsers) : [];
       existing.coordinator.continueSlice(writer, tail.toolResults, steeringBlocks, signal);
-      this.commitAnchorOnSliceFinish(existing, writer, context.messages);
+      this.commitAnchorOnSliceFinish(existing, writer, [...context.messages]);
       return;
     }
 
@@ -455,6 +459,11 @@ export class BridgeSessionManager {
     const persistedAnchor = existing?.anchor ?? (await this.options.getPersistedAnchor?.());
     const divergence = checkHistoryDivergence(context.messages, persistedAnchor);
     if (divergence.status === "diverged") {
+      this.options.logger.warn("session.diverged", divergence.reason, {
+        sessionKey,
+        expectedFingerprint: persistedAnchor?.lastMessageFingerprint,
+        expectedResponseId: persistedAnchor?.lastResponseId,
+      });
       writer.fail(new BridgeError("session_diverged", divergence.reason, { retryable: false }), false);
       return;
     }
@@ -485,7 +494,7 @@ export class BridgeSessionManager {
     const promptBlocks = mergeUserMessagesToAcpBlocks(tail.trailingUsers);
 
     binding.coordinator.startTurn(writer, promptBlocks, signal);
-    this.commitAnchorOnSliceFinish(binding, writer, context.messages);
+    this.commitAnchorOnSliceFinish(binding, writer, [...context.messages]);
   }
 
   private commitAnchorOnSliceFinish(
@@ -497,13 +506,14 @@ export class BridgeSessionManager {
       if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return;
       const committedMessages = [...messagesSnapshot, finalMsg];
       const anchor: SessionAnchor = {
-        version: 1,
+        version: CURRENT_ANCHOR_VERSION,
         acpSessionId: binding.acpSessionId,
         cwd: binding.cwd,
         modelId: binding.modelId,
         ...(binding.thoughtLevel ? { thoughtLevel: binding.thoughtLevel } : {}),
         mode: binding.mode,
         turnCount: binding.coordinator.currentTurnNumber,
+        ...(finalMsg.responseId ? { lastResponseId: finalMsg.responseId } : {}),
         lastMessageFingerprint: fingerprintMessages(committedMessages),
         mcpFingerprint: binding.mcpFingerprint,
         updatedAt: Date.now(),

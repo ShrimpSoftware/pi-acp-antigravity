@@ -2,6 +2,14 @@ export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity (ACP)";
 export const API_ID = "antigravity-acp" as const;
 export const ANCHOR_ENTRY_TYPE = "antigravity-bridge:anchor";
+
+/**
+ * Anchor/fingerprint schema version. Version 1 anchors (written by <=0.1.3)
+ * fingerprinted raw, hook-transformed messages and are NOT comparable to the
+ * normalized v2 fingerprint, so they are treated leniently once and upgraded
+ * on the next committed slice.
+ */
+export const CURRENT_ANCHOR_VERSION = 2;
 export const MCP_BRIDGE_SERVER_NAME = "pi-bridge";
 export const MCP_TOOL_PREFIX = "pi_";
 
@@ -87,13 +95,17 @@ export interface BridgeConfig {
 }
 
 export interface SessionAnchor {
-  version: 1;
+  version: 1 | 2;
   acpSessionId: string;
+  /** Previous ACP session ID when this anchor was just created by native `session/fork`. */
+  forkedFromSessionId?: string;
   cwd: string;
   modelId: string;
   thoughtLevel?: string;
   mode: AgyExecutionMode;
   turnCount: number;
+  /** Exact `AssistantMessage.responseId` (`agy:<session>/<turn>.<slice>`) of the last committed slice. */
+  lastResponseId?: string;
   lastMessageFingerprint: string;
   mcpFingerprint: string;
   updatedAt: number;

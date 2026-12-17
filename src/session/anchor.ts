@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { Message } from "@earendil-works/pi-ai";
-import { ANCHOR_ENTRY_TYPE, type SessionAnchor } from "../types.js";
+import { ANCHOR_ENTRY_TYPE, CURRENT_ANCHOR_VERSION, type SessionAnchor } from "../types.js";
 
 export interface ParsedResponseId {
   acpSessionId: string;
@@ -34,35 +34,129 @@ export function parseResponseId(responseId: string | undefined): ParsedResponseI
 }
 
 /**
- * Computes a stable SHA-256 fingerprint of a Pi message prefix (ignoring system messages)
- * so we can detect when a user rewound or edited history beyond what ACP owns.
+ * Ephemeral XML wrappers injected per-request by Pi `context` hooks and
+ * harnesses (`<system-reminder>`, `<omo-senpi-task>`, `<environment_context>`,
+ * `<ultrawork-mode>`, loop-guard reminders). Tag-name matchers require
+ * whitespace or `>` right after the name and attribute scans are capped
+ * (ATTRIBUTE_SCAN_CAP), so adversarial text cannot force quadratic backtracking.
+ */
+const ATTRIBUTE_SCAN_CAP = 2000;
+const EPHEMERAL_TAG_FAMILIES: ReadonlyArray<{ open: RegExp; close: RegExp }> = [
+  {
+    open: new RegExp(`<system-reminder(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
+    close: /<\/system-reminder>/gi,
+  },
+  {
+    open: new RegExp(`<omo-[a-z0-9_-]+(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
+    close: /<\/omo-[a-z0-9_-]+>/gi,
+  },
+  {
+    open: new RegExp(`<environment_context(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
+    close: /<\/environment_context>/gi,
+  },
+  {
+    open: new RegExp(`<ultrawork-mode(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
+    close: /<\/ultrawork-mode>/gi,
+  },
+  {
+    open: new RegExp(`<[a-z][a-z0-9_-]*-reminder(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
+    close: /<\/[a-z][a-z0-9_-]*-reminder>/gi,
+  },
+];
+
+interface TagMatch {
+  start: number;
+  end: number;
+}
+
+function collectTagMatches(re: RegExp, text: string): TagMatch[] {
+  re.lastIndex = 0;
+  const matches: TagMatch[] = [];
+  let m = re.exec(text);
+  while (m) {
+    matches.push({ start: m.index, end: m.index + m[0].length });
+    m = re.exec(text);
+  }
+  return matches;
+}
+
+/**
+ * Removes matched open/close tag pairs leftmost-first, mirroring regex
+ * `<open>...<close>` semantics but with two linear scans: cost stays O(n)
+ * regardless of how many unclosed opening tags the text contains.
+ */
+function stripTagFamily(text: string, open: RegExp, close: RegExp): string {
+  const opens = collectTagMatches(open, text);
+  if (opens.length === 0) return text;
+  const closes = collectTagMatches(close, text);
+  if (closes.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  let closeIdx = 0;
+  for (const openTag of opens) {
+    if (openTag.start < cursor) continue;
+    while (closeIdx < closes.length && closes[closeIdx]!.start < openTag.end) closeIdx++;
+    if (closeIdx >= closes.length) break;
+    out += text.slice(cursor, openTag.start);
+    cursor = closes[closeIdx]!.end;
+    closeIdx++;
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
+function stripEphemeralContextTags(text: string): string {
+  let stripped = text;
+  for (const family of EPHEMERAL_TAG_FAMILIES) {
+    stripped = stripTagFamily(stripped, family.open, family.close);
+  }
+  return stripped.trim();
+}
+
+/**
+ * Computes a stable SHA-256 fingerprint of a Pi message prefix (ignoring system
+ * messages, prunable tool results, and ephemeral extension-injected reminder
+ * wrappers) so we can detect when a user rewound or edited history beyond what
+ * ACP owns without false-positiving on Pi `context` hook transforms.
  */
 export function fingerprintMessages(messages: readonly Message[]): string {
   const hash = crypto.createHash("sha256");
   let count = 0;
   for (const msg of messages) {
-    if (msg.role === "system") continue;
-    count += 1;
-    hash.update(msg.role);
-    hash.update(":");
+    if (msg.role === "system" || msg.role === "toolResult") continue;
     if (msg.role === "user") {
+      const normalizedParts: string[] = [];
       if (typeof msg.content === "string") {
-        hash.update(msg.content);
+        const cleaned = stripEphemeralContextTags(msg.content);
+        if (cleaned.length > 0) normalizedParts.push(cleaned);
       } else {
         for (const part of msg.content) {
-          hash.update(part.type === "text" ? part.text : `[img:${part.mimeType}:${part.data.length}]`);
+          if (part.type === "text") {
+            const cleaned = stripEphemeralContextTags(part.text);
+            if (cleaned.length > 0) normalizedParts.push(cleaned);
+          } else {
+            normalizedParts.push(`[img:${part.mimeType}:${part.data.length}]`);
+          }
         }
       }
+      // Skip purely synthetic/ephemeral reminder messages (e.g. transient loop guards)
+      if (normalizedParts.length === 0) continue;
+      count += 1;
+      hash.update("user:");
+      for (const part of normalizedParts) {
+        hash.update(part);
+      }
+      hash.update("\n");
     } else if (msg.role === "assistant") {
+      count += 1;
+      hash.update("assistant:");
       hash.update(msg.responseId ?? "");
       for (const part of msg.content) {
         if (part.type === "text") hash.update(`t:${part.text}`);
         else if (part.type === "toolCall") hash.update(`c:${part.id}:${part.name}`);
       }
-    } else if (msg.role === "toolResult") {
-      hash.update(`${msg.toolCallId}:${msg.isError ? "err" : "ok"}`);
+      hash.update("\n");
     }
-    hash.update("\n");
   }
   return `${count}:${hash.digest("hex").slice(0, 16)}`;
 }
@@ -74,7 +168,11 @@ export function findLatestAnchorFromEntries(entries: readonly unknown[]): Sessio
     const rec = entry as { type?: unknown; customType?: unknown; data?: unknown };
     if (rec.type === "custom" && rec.customType === ANCHOR_ENTRY_TYPE && rec.data && typeof rec.data === "object") {
       const data = rec.data as Partial<SessionAnchor>;
-      if (data.version === 1 && typeof data.acpSessionId === "string" && data.acpSessionId.length > 0) {
+      if (
+        (data.version === 1 || data.version === CURRENT_ANCHOR_VERSION) &&
+        typeof data.acpSessionId === "string" &&
+        data.acpSessionId.length > 0
+      ) {
         return data as SessionAnchor;
       }
     }
@@ -97,6 +195,9 @@ export type DivergenceCheck =
   | { status: "ok" }
   | { status: "diverged"; reason: string };
 
+const DIVERGED_HISTORY_REASON =
+  "Pi conversation history diverged from the Antigravity ACP session (e.g. via /tree rewind or manual edit). Start a new session or use /fork from the latest turn instead of replaying history.";
+
 /**
  * Checks whether the current Pi transcript prefix (up through the last assistant message)
  * matches the ACP session's committed fingerprint. If the user navigated backward in the
@@ -116,32 +217,67 @@ export function checkHistoryDivergence(
     }
   }
 
-  // Brand-new session (no assistant messages yet)
+  // No assistant messages left: either a genuinely new session, or the user
+  // rewound past the anchor's committed slice.
   if (lastAssistantIdx < 0) {
+    if (committedAnchor.lastResponseId) {
+      return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
+    }
     return { status: "ok" };
   }
 
   const lastAssistant = messages[lastAssistantIdx]!;
   if (lastAssistant.role === "assistant" && lastAssistant.responseId) {
     const parsed = parseResponseId(lastAssistant.responseId);
-    if (parsed && parsed.acpSessionId !== committedAnchor.acpSessionId) {
-      return {
-        status: "diverged",
-        reason: `Pi branch points to ACP session ${parsed.acpSessionId}, but active worker holds ${committedAnchor.acpSessionId}.`,
-      };
+    if (parsed) {
+      const matchesSession =
+        parsed.acpSessionId === committedAnchor.acpSessionId ||
+        (committedAnchor.forkedFromSessionId !== undefined &&
+          parsed.acpSessionId === committedAnchor.forkedFromSessionId);
+      if (!matchesSession) {
+        return {
+          status: "diverged",
+          reason: `Pi branch points to ACP session ${parsed.acpSessionId}, but active worker holds ${committedAnchor.acpSessionId}.`,
+        };
+      }
     }
   }
 
-  const prefixFingerprint = fingerprintMessages(messages.slice(0, lastAssistantIdx + 1));
+  // Legacy (v1, pre-0.1.4) anchors fingerprinted raw hook-transformed messages,
+  // which is not comparable to the normalized v2 fingerprint. History integrity
+  // cannot be verified against them, so accept the turn (session id already
+  // checked above) and let the next committed slice upgrade the anchor. This
+  // also unsticks sessions that 0.1.3 falsely flagged as diverged.
+  if (committedAnchor.version !== CURRENT_ANCHOR_VERSION) {
+    return { status: "ok" };
+  }
+
+  // Anchor-position check: the slice the anchor committed must still be present
+  // and the prefix up through it must be intact. Anything AFTER the committed
+  // slice (new user input, tool results, failed/aborted turns that were never
+  // anchored, turns answered by another provider) is uncommitted input and can
+  // never count as divergence.
+  let anchorIdx = lastAssistantIdx;
+  if (committedAnchor.lastResponseId) {
+    anchorIdx = -1;
+    for (let i = lastAssistantIdx; i >= 0; i--) {
+      const msg = messages[i]!;
+      if (msg.role === "assistant" && msg.responseId === committedAnchor.lastResponseId) {
+        anchorIdx = i;
+        break;
+      }
+    }
+    if (anchorIdx < 0) {
+      return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
+    }
+  }
+
+  const prefixFingerprint = fingerprintMessages(messages.slice(0, anchorIdx + 1));
   if (
     committedAnchor.lastMessageFingerprint &&
     prefixFingerprint !== committedAnchor.lastMessageFingerprint
   ) {
-    return {
-      status: "diverged",
-      reason:
-        "Pi conversation history diverged from the Antigravity ACP session (e.g. via /tree rewind or manual edit). Start a new session or use /fork from the latest turn instead of replaying history.",
-    };
+    return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
   }
 
   return { status: "ok" };

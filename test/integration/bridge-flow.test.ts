@@ -774,4 +774,456 @@ describe("Bridge end-to-end integration flows", () => {
       await manager.shutdown();
     }
   });
+
+  test("16. Ephemeral context-hook wrappers & transient loop-guard steering do not trigger false session_diverged", async () => {
+    let savedAnchor: SessionAnchor | undefined;
+    let promptNum = 0;
+    const { manager } = createHarness(
+      async ({ params, sendUpdate, signal }) => {
+        promptNum += 1;
+        if (promptNum === 1) {
+          sendUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "loop-tc-1",
+            title: "Read file",
+            kind: "read",
+            status: "in_progress",
+            rawInput: { path: "src/index.ts" },
+          });
+          sendUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "loop-tc-1",
+            status: "completed",
+            content: [{ type: "content", content: { type: "text", text: "ok" } }],
+          });
+          // Hold the turn open until the loop-guard steer cancels it (the
+          // deterministic signal that the steering path actually fired).
+          await new Promise<void>((r) => {
+            signal.addEventListener("abort", () => r(), { once: true });
+          });
+          return { stopReason: "cancelled" };
+        }
+        const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `Reply #${promptNum}: ${text.slice(0, 30)}` },
+        });
+        return { stopReason: "end_turn" };
+      },
+      {},
+      {
+        onAnchorUpdate: (a) => {
+          savedAnchor = a;
+        },
+        getPersistedAnchor: () => savedAnchor,
+      },
+    );
+
+    try {
+      // Turn 1: omo-senpi wraps the first user message with ephemeral XML blocks
+      const messages: Message[] = [
+        {
+          role: "user",
+          content:
+            "<omo-senpi-task>Task instructions</omo-senpi-task>" +
+            "<environment_context><cwd>/repo</cwd></environment_context>" +
+            "are interrupt and steer implemented?" +
+            "<system-reminder>This is the first request of the session.</system-reminder>",
+          timestamp: 1,
+        },
+      ];
+
+      // During Turn 1's tool slice, omo-senpi injects a LOOP GUARD steer reminder
+      let injectedLoopGuard = false;
+      const t1 = await drivePiTurn({
+        manager,
+        sessionId: "s-omo-context",
+        messages,
+        onSlice: (slice) => {
+          if (slice.stopReason === "toolUse" && !injectedLoopGuard) {
+            injectedLoopGuard = true;
+            messages.push({
+              role: "user",
+              content:
+                "<system-reminder> LOOP GUARD - NEAR-IDENTICAL TOOL CALLS: your last 5 calls </system-reminder>",
+              timestamp: 2,
+            });
+          }
+        },
+      });
+      expect(t1.finalMessage.stopReason).toBe("stop");
+      expect(savedAnchor?.lastResponseId).toBe(t1.finalMessage.responseId);
+
+      // Turn 2: omo-senpi's context hook strips Turn 1's ephemeral XML wrappers, drops the
+      // transient loop-guard message, and prunes the old toolResult before calling streamSimple.
+      const turn2Messages: Message[] = [
+        { role: "user", content: "are interrupt and steer implemented?", timestamp: 1 },
+        ...messages.filter((m) => m.role === "assistant"),
+        { role: "user", content: "ill test it now then!!", timestamp: 3 },
+      ];
+      const t2 = await drivePiTurn({
+        manager,
+        sessionId: "s-omo-context",
+        messages: turn2Messages,
+      });
+      expect(t2.finalMessage.stopReason).toBe("stop");
+      expect(t2.finalMessage.diagnostics).toBeUndefined();
+      const t2Text = t2.finalMessage.content
+        .filter((b) => b.type === "text")
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+      expect(t2Text).toContain("ill test it now then!!");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("17. Abort/failure mid-turn never poisons the anchor: next user turn continues normally", async () => {
+    let promptCalls = 0;
+    const turn2Started = deferred<void>();
+    const { manager } = createHarness(async ({ sendUpdate, signal }) => {
+      promptCalls += 1;
+      const call = promptCalls;
+      if (call === 2) {
+        // Turn 2 hangs until the user aborts it.
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "partial" },
+        });
+        turn2Started.resolve();
+        await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }));
+        return { stopReason: "cancelled" };
+      }
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `reply-${call}` },
+      });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "Turn 1", timestamp: 1 }];
+      const t1 = await drivePiTurn({ manager, sessionId: "s-fail", messages });
+      expect(t1.finalMessage.stopReason).toBe("stop");
+
+      // Turn 2: aborted mid-stream - the slice is never anchored, but the partial
+      // assistant message stays in Pi history (worst case for divergence checks).
+      const ac = new AbortController();
+      const s2 = manager.stream(
+        model,
+        { messages: [...messages, { role: "user", content: "Turn 2", timestamp: 2 }] },
+        { sessionId: "s-fail", signal: ac.signal },
+      );
+      await turn2Started.promise;
+      ac.abort();
+      const t2 = await s2.result();
+      expect(t2.stopReason).toBe("aborted");
+      messages.push({ role: "user", content: "Turn 2", timestamp: 2 });
+      messages.push(t2);
+
+      // Turn 3 must continue normally - no false session_diverged from the
+      // unanchored aborted slice sitting between the anchor and the new input.
+      messages.push({ role: "user", content: "Turn 3", timestamp: 3 });
+      const t3 = await drivePiTurn({ manager, sessionId: "s-fail", messages });
+      expect(t3.finalMessage.stopReason).toBe("stop");
+      expect(t3.finalMessage.diagnostics).toBeUndefined();
+      expect(promptCalls).toBe(3);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("18. Upgrading with a persisted 0.1.3 (v1) anchor unstucks the session and upgrades it to v2", async () => {
+    let savedAnchor: SessionAnchor | undefined;
+    // Simulates an anchor written by 0.1.3: old-algorithm fingerprint that hashed
+    // toolResults and raw hook wrappers, and no lastResponseId.
+    const legacyAnchor: SessionAnchor = {
+      version: 1,
+      acpSessionId: "mock-session-1",
+      cwd: process.cwd(),
+      modelId: "gemini-4-neon",
+      mode: "default",
+      turnCount: 1,
+      lastMessageFingerprint: "4:0badf00ddeadbeef",
+      mcpFingerprint: "disabled",
+      updatedAt: 1,
+    };
+    const { manager } = createHarness(
+      async ({ sendUpdate }) => {
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Ack." },
+        });
+        return { stopReason: "end_turn" };
+      },
+      {},
+      {
+        onAnchorUpdate: (a) => {
+          savedAnchor = a;
+        },
+        getPersistedAnchor: () => legacyAnchor,
+      },
+    );
+
+    try {
+      const asst1: Message = {
+        role: "assistant",
+        content: [{ type: "text", text: "Turn 1 reply" }],
+        api: "antigravity-bridge",
+        provider: PROVIDER_ID,
+        model: "gemini-4-neon",
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        responseId: "agy:mock-session-1/1.1",
+        timestamp: 2,
+      } as Message;
+      const messages: Message[] = [
+        { role: "user", content: "Turn 1", timestamp: 1 },
+        asst1,
+        {
+          role: "toolResult",
+          toolCallId: "tc-1",
+          toolName: "agy_read",
+          content: [{ type: "text", text: "data" }],
+          isError: false,
+          timestamp: 3,
+        },
+        { role: "user", content: "Turn 2 after upgrade", timestamp: 4 },
+      ];
+      const t = await drivePiTurn({ manager, sessionId: "s-upgrade", messages });
+      expect(t.finalMessage.stopReason).toBe("stop");
+      expect(t.finalMessage.diagnostics).toBeUndefined();
+      // The committed anchor is upgraded to the current schema version.
+      expect(savedAnchor?.version).toBe(2);
+      expect(savedAnchor?.lastResponseId).toBe(t.finalMessage.responseId);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("19. Escape during the mid-steering settle window cannot poison the next turn", async () => {
+    let promptCalls = 0;
+    const firstToolDispatched = deferred<void>();
+    const staleTextGoAhead = deferred<void>();
+    const steeringCancelArrived = deferred<void>();
+    const allowCancelledSettle = deferred<void>();
+    const { manager } = createHarness(async ({ params, sendUpdate, signal }) => {
+      promptCalls += 1;
+      const call = promptCalls;
+      if (call === 1) {
+        sendUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "esc-tc-1",
+          kind: "execute",
+          title: "Long command",
+          status: "in_progress",
+        });
+        firstToolDispatched.resolve();
+        // Stream more text only after slice 1 closed, so it lands in the outbox
+        // with no attached writer - the exact state Escape+steering must clear.
+        await staleTextGoAhead.promise;
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "STALE-TURN1-TEXT" },
+        });
+        // The steering cancel may already have fired while we waited for the
+        // go-ahead; AbortSignal does not replay past events to late listeners.
+        if (!signal.aborted) {
+          await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }));
+        }
+        // Hold the cancelled settlement open so the test controls when the
+        // superseded prompt's completion runs.
+        steeringCancelArrived.resolve();
+        await allowCancelledSettle.promise;
+        return { stopReason: "cancelled" };
+      }
+      const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `Reply: ${text}` },
+      });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "Initial task", timestamp: 1 }];
+      const s1 = manager.stream(model, { messages: [...messages] }, { sessionId: "s-esc" });
+      await firstToolDispatched.promise;
+      const slice1 = await s1.result();
+      expect(slice1.stopReason).toBe("toolUse");
+      messages.push(slice1);
+      staleTextGoAhead.resolve();
+
+      // Steering message arrives while the turn is active.
+      messages.push({ role: "user", content: "Stop and do X", timestamp: 2 });
+      const ac2 = new AbortController();
+      const s2 = manager.stream(
+        model,
+        { messages: [...messages] },
+        { sessionId: "s-esc", signal: ac2.signal },
+      );
+
+      // The steering flow cancels the active turn; press Escape while the
+      // cancelled prompt is still settling.
+      await steeringCancelArrived.promise;
+      ac2.abort();
+      const steered = await s2.result();
+      expect(steered.stopReason).toBe("aborted");
+      // Only NOW let the superseded prompt settle, and let its completion run
+      // BEFORE the next user turn starts: the prompt-epoch guard alone must
+      // drop it (steeringInFlight is already false and no new turn has bumped
+      // the epoch yet).
+      allowCancelledSettle.resolve();
+      await new Promise<void>((r) => setTimeout(r, 50));
+      expect(promptCalls).toBe(1);
+
+      // The next user turn must start a real turn: no stale outbox text replayed
+      // as a phantom continuation, and the prompt actually reaches ACP.
+      messages.push({ role: "user", content: "Are you still there?", timestamp: 3 });
+      const t3 = await drivePiTurn({ manager, sessionId: "s-esc", messages });
+      expect(t3.finalMessage.stopReason).toBe("stop");
+      expect(t3.finalMessage.diagnostics).toBeUndefined();
+      const t3Text = t3.finalMessage.content
+        .filter((b) => b.type === "text")
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+      expect(t3Text).toContain("Are you still there?");
+      expect(t3Text).not.toContain("STALE-TURN1-TEXT");
+      expect(promptCalls).toBe(2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("20. After native fork, subsequent turns run on the forked ACP session without false divergence", async () => {
+    const promptSessionIds: string[] = [];
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      promptSessionIds.push(params.sessionId);
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `ack-${promptSessionIds.length}` },
+      });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const messages: Message[] = [{ role: "user", content: "Turn 1", timestamp: 1 }];
+      const t1 = await drivePiTurn({ manager, sessionId: "s-forkflow", messages });
+      expect(t1.finalMessage.stopReason).toBe("stop");
+
+      const forkedAnchor = await manager.forkSession("s-forkflow", "s-forkflow");
+      expect(forkedAnchor).toBeDefined();
+      const forkedId = forkedAnchor!.acpSessionId;
+      expect(forkedId).toBe("mock-session-2");
+
+      // First post-fork turn: history still carries pre-fork responseIds.
+      messages.push({ role: "user", content: "Turn 2 post-fork", timestamp: 2 });
+      const t2 = await drivePiTurn({ manager, sessionId: "s-forkflow", messages });
+      expect(t2.finalMessage.stopReason).toBe("stop");
+      expect(t2.finalMessage.diagnostics).toBeUndefined();
+      expect(t2.finalMessage.responseId).toBe(`agy:${forkedId}/2.1`);
+
+      // Second post-fork turn must stay on the forked session. Regression: the
+      // coordinator kept the pre-fork session id, so this turn diverged and the
+      // prompts went to the old session.
+      messages.push({ role: "user", content: "Turn 3 post-fork", timestamp: 3 });
+      const t3 = await drivePiTurn({ manager, sessionId: "s-forkflow", messages });
+      expect(t3.finalMessage.stopReason).toBe("stop");
+      expect(t3.finalMessage.diagnostics).toBeUndefined();
+
+      expect(promptSessionIds).toEqual(["mock-session-1", forkedId, forkedId]);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("21. Escape during a mirror tool (aborted follow-up slice) clears buffered output: next turn reaches ACP", async () => {
+    let promptCalls = 0;
+    const firstToolDispatched = deferred<void>();
+    const staleTextGoAhead = deferred<void>();
+    const { manager } = createHarness(async ({ params, sendUpdate, signal }) => {
+      promptCalls += 1;
+      const call = promptCalls;
+      if (call === 1) {
+        sendUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "esc-tc-2",
+          kind: "execute",
+          title: "Long command",
+          status: "in_progress",
+        });
+        firstToolDispatched.resolve();
+        await staleTextGoAhead.promise;
+        sendUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "STALE-TURN1-TEXT" },
+        });
+        await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }));
+        return { stopReason: "cancelled" };
+      }
+      const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `Reply: ${text}` },
+      });
+      return { stopReason: "end_turn" };
+    });
+
+    const outboxLength = (): number => {
+      const binding = manager.listBindings()[0];
+      if (!binding) return 0;
+      return (binding.coordinator as unknown as { outbox: unknown[] }).outbox.length;
+    };
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "Initial task", timestamp: 1 }];
+      const s1 = manager.stream(model, { messages: [...messages] }, { sessionId: "s-esc-tool" });
+      await firstToolDispatched.promise;
+      const slice1 = await s1.result();
+      expect(slice1.stopReason).toBe("toolUse");
+      messages.push(slice1);
+      staleTextGoAhead.resolve();
+      for (let i = 0; i < 200 && outboxLength() === 0; i++) {
+        await new Promise<void>((r) => setTimeout(r, 5));
+      }
+      expect(outboxLength()).toBeGreaterThan(0);
+
+      // pi-agent-core re-invokes streamSimple with the aborted signal after an
+      // aborted tool batch: continueSlice's pre-check runs abortActiveTurn while
+      // the outbox still holds the stale text.
+      const ac = new AbortController();
+      ac.abort();
+      const s2 = manager.stream(
+        model,
+        { messages: [...messages] },
+        { sessionId: "s-esc-tool", signal: ac.signal },
+      );
+      const abortedSlice = await s2.result();
+      expect(abortedSlice.stopReason).toBe("aborted");
+
+      messages.push({ role: "user", content: "Are you still there?", timestamp: 2 });
+      const t3 = await drivePiTurn({ manager, sessionId: "s-esc-tool", messages });
+      expect(t3.finalMessage.stopReason).toBe("stop");
+      expect(t3.finalMessage.diagnostics).toBeUndefined();
+      const t3Text = t3.finalMessage.content
+        .filter((b) => b.type === "text")
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+      expect(t3Text).toContain("Are you still there?");
+      expect(t3Text).not.toContain("STALE-TURN1-TEXT");
+      expect(promptCalls).toBe(2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
 });

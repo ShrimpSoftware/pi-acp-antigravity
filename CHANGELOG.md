@@ -2,6 +2,25 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.4] - 2026-12-17
+
+### Fixed
+- **Upgrading no longer breaks existing sessions (anchor migration).** Anchors are now schema-versioned (`version: 2`). Pre-0.1.4 anchors used an incompatible fingerprint (raw hook-transformed messages, tool results included), so resumed sessions with tool results - and sessions 0.1.3 had falsely stuck - were permanently rejected. Legacy anchors are now accepted once (session-id check still enforced) and upgraded on the next committed slice.
+- **Native `session/fork` actually runs on the forked ACP session.** The turn coordinator kept prompting the pre-fork session id, so post-fork turns went to the old session and the second post-fork turn reported `session_diverged`. The coordinator now follows the forked session id for prompts, cancels, responseIds, and update filtering.
+- **Escape pressed during the mid-steering settle window no longer kills the next turn.** Two holes closed: `startTurn` now begins a new prompt epoch on entry so a stale `cancelled` resolution from the superseded prompt can never poison a later turn, and both `startTurn`'s early return and `abortActiveTurn` clear the outbox - previously, text Antigravity streamed while Pi was between slices survived the aborted steering and made the next message a phantom `continueSlice` that replayed the stale text as a normal `stop` reply without ever reaching ACP.
+- **A stale cancelled prompt no longer poisons the next turn.** After Escape/abort, the previous turn's `runAcpPrompt` continuation could resolve `cancelled` AFTER the next turn had already started (which resets `this.aborted`), and would fail the new turn's live writer with `aborted` ("Antigravity cancelled turn"). `TurnCoordinator` now tags each prompt with a monotonic epoch and ignores completions from any epoch other than the live turn's.
+- **False `session_diverged` provider error on every normal follow-up turn.** Pi request-time `context` hooks (omo/senpi, steering reminders) ephemerally inject `<omo-senpi-task>`, `<environment_context>`, `<system-reminder>` wrappers into earlier user messages, inject transient `LOOP GUARD` reminder messages mid-turn, and prune old `toolResult`s between turns. The anchor fingerprint was computed over the transformed message list, so the next turn always mismatched and the session was permanently stuck with `Provider error: Pi conversation history diverged ...`. `fingerprintMessages` now strips ephemeral extension wrappers, skips purely synthetic reminder messages, and ignores prunable tool results.
+- **Aborted/failed turns no longer poison the session anchor.** A slice that ends `aborted`/`error` is never committed to the anchor, and `checkHistoryDivergence` now verifies the anchor's exact committed slice (`lastResponseId`) plus the prefix up through it, so an unanchored failed turn sitting in history never falsely reports divergence - while `/tree` rewinds, cross-session switches, and edits to the committed prefix are still refused.
+- **First turn after native `session/fork` no longer reports divergence.** Forked anchors record `forkedFromSessionId`, so the pre-fork assistant messages (which keep the old ACP session id in their `responseId`) validate cleanly until the first post-fork slice commits.
+- Added structured `session.diverged` warning logs with expected fingerprint/responseId to make genuine divergence diagnosable.
+
+### Tests
+- Unit coverage for ephemeral-wrapper normalization, pruned tool results, trailing failed turns, rewind-to-zero, committed-prefix edits, and legacy v1 anchor acceptance.
+- Integration tests 16-21 reproduce the reported omo/senpi `LOOP GUARD` flow, abort-then-continue, the 0.1.3 anchor upgrade path, Escape inside the steering window, Escape during a mirror tool (aborted follow-up slice), and the post-fork continuation end-to-end against the mock ACP harness.
+
+### Notes
+- Mixed-provider sessions: if another provider answered turns between Antigravity turns, 0.1.4 now continues silently instead of refusing with `session_diverged` (those turns are uncommitted input; nothing is replayed to Antigravity, and Antigravity never sees them).
+
 ## [0.1.3] - 2026-12-17
 
 ### Changed

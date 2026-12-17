@@ -136,9 +136,21 @@ export class TurnCoordinator {
   private aborted = false;
   private steeringInFlight = false;
   private activePromptPromise?: Promise<void>;
+  private promptEpoch = 0;
+  private acpSessionId: string;
 
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.maxMcpResultBytes = options.maxMcpResultBytes ?? 128 * 1024;
+    this.acpSessionId = options.acpSessionId;
+  }
+
+  /**
+   * Points this coordinator at a new ACP session after native `session/fork`.
+   * Everything the coordinator emits (prompts, cancels, responseIds, update
+   * filters) must follow the forked session id or the fork is cosmetic.
+   */
+  setAcpSessionId(sessionId: string): void {
+    this.acpSessionId = sessionId;
   }
 
   get isTurnActive(): boolean {
@@ -177,6 +189,15 @@ export class TurnCoordinator {
     promptBlocks: AcpContentBlock[],
     signal?: AbortSignal,
   ): void {
+    // Every startTurn begins a new prompt generation, including calls that
+    // return early below: the previous turn's in-flight prompt must be
+    // invalidated even when this call never reaches ACP (e.g. Escape landed
+    // during the mid-steering settle window).
+    const epoch = ++this.promptEpoch;
+    // A turn that never starts must leave no continuation state behind: stale
+    // buffered output would otherwise make the next Pi stream a phantom
+    // continueSlice that never reaches ACP.
+    this.outbox.length = 0;
     if (signal?.aborted) {
       writer.fail(new BridgeError("aborted", "Request aborted before starting turn"), true);
       return;
@@ -186,11 +207,10 @@ export class TurnCoordinator {
     this.sliceNumber = 1;
     this.turnActive = true;
     this.aborted = false;
-    this.outbox.length = 0;
     this.retryGuard.reset();
     this.options.mirrorRegistry.clear();
 
-    writer.setResponseId(formatResponseId(this.options.acpSessionId, this.turnNumber, this.sliceNumber));
+    writer.setResponseId(formatResponseId(this.acpSessionId, this.turnNumber, this.sliceNumber));
     this.attachWriter(writer, signal);
 
     if (this.options.mcpServer) {
@@ -200,7 +220,7 @@ export class TurnCoordinator {
     this.startWatchdog();
     this.options.tasksWidget?.setWorkingMessage("Antigravity thinking...");
 
-    const promptPromise = this.runAcpPrompt(promptBlocks);
+    const promptPromise = this.runAcpPrompt(promptBlocks, epoch);
     this.activePromptPromise = promptPromise;
   }
 
@@ -231,7 +251,7 @@ export class TurnCoordinator {
 
     // 3. Normal continuation: attach the new Pi writer and immediately drain buffered Outbox
     this.sliceNumber += 1;
-    writer.setResponseId(formatResponseId(this.options.acpSessionId, this.turnNumber, this.sliceNumber));
+    writer.setResponseId(formatResponseId(this.acpSessionId, this.turnNumber, this.sliceNumber));
     this.attachWriter(writer, signal);
     this.watchdog?.noteActivity();
     this.drainOutbox();
@@ -247,7 +267,7 @@ export class TurnCoordinator {
    * Handles incoming ACP `session/update` notifications for this session.
    */
   handleSessionUpdate(notification: AcpSessionNotification): void {
-    if (notification.sessionId !== this.options.acpSessionId) return;
+    if (notification.sessionId !== this.acpSessionId) return;
     if (!this.turnActive && notification.update.sessionUpdate !== "usage_update") return;
 
     this.watchdog?.noteActivity();
@@ -473,10 +493,13 @@ export class TurnCoordinator {
   abortActiveTurn(reason = "Aborted by user"): void {
     if (!this.turnActive && !this.activeWriter) return;
     this.aborted = true;
+    // The turn is dead: drop any buffered output so the next Pi stream starts
+    // a real turn instead of draining leftovers as a phantom continuation.
+    this.outbox.length = 0;
     this.clearBatchTimers();
     this.disposeWatchdog();
 
-    this.options.client.cancel({ sessionId: this.options.acpSessionId });
+    this.options.client.cancel({ sessionId: this.acpSessionId });
     this.rejectAllParkedMcp(reason);
     this.cancelAllPendingInteractions();
     this.options.mirrorRegistry.settleAllOpen("failed", reason);
@@ -499,13 +522,16 @@ export class TurnCoordinator {
     this.abortActiveTurn("Session closed");
   }
 
-  private async runAcpPrompt(promptBlocks: AcpContentBlock[]): Promise<void> {
+  private async runAcpPrompt(promptBlocks: AcpContentBlock[], epoch: number): Promise<void> {
     try {
       const result: AcpSessionPromptResult = await this.options.client.prompt({
-        sessionId: this.options.acpSessionId,
+        sessionId: this.acpSessionId,
         prompt: promptBlocks,
       });
 
+      // A newer turn has already started: this stale (usually cancelled) prompt
+      // must never touch the live turn's writer or turn state.
+      if (epoch !== this.promptEpoch) return;
       if (this.aborted || this.steeringInFlight) return;
 
       // Flush any trailing safe text buffered in the 429 guard
@@ -530,6 +556,7 @@ export class TurnCoordinator {
 
       this.finishTurnCleanly(reason, result.stopReason, usage);
     } catch (err) {
+      if (epoch !== this.promptEpoch) return;
       if (this.aborted || this.steeringInFlight) return;
       const error = err instanceof Error ? err : new Error(String(err));
       const isAbort = error instanceof BridgeError && error.code === "aborted";
@@ -548,7 +575,7 @@ export class TurnCoordinator {
     this.rejectAllParkedMcp("Superseded by user steering input");
     this.cancelAllPendingInteractions();
     this.options.mirrorRegistry.settleAllOpen("failed", "Superseded by user steering");
-    this.options.client.cancel({ sessionId: this.options.acpSessionId });
+    this.options.client.cancel({ sessionId: this.acpSessionId });
 
     // Wait briefly for the cancelled prompt promise to settle before issuing the steering prompt
     if (this.activePromptPromise) {
@@ -572,7 +599,7 @@ export class TurnCoordinator {
   private triggerQuotaKillSwitch(detectedReason: string): void {
     if (this.aborted) return;
     this.options.logger?.warn("acp.quota_retry_spam_intercepted", detectedReason);
-    this.options.client.cancel({ sessionId: this.options.acpSessionId });
+    this.options.client.cancel({ sessionId: this.acpSessionId });
     this.finishTurnWithError(
       new BridgeError(
         "quota_exhausted",
@@ -792,7 +819,7 @@ export class TurnCoordinator {
           ? `Antigravity ACP turn stalled for ${secs}s while a tool/permission was active.`
           : `Antigravity ACP turn produced no output for ${secs}s.`;
         this.options.logger?.error("acp.watchdog_timeout", msg, { busy, timeoutMs });
-        this.options.client.cancel({ sessionId: this.options.acpSessionId });
+        this.options.client.cancel({ sessionId: this.acpSessionId });
         this.finishTurnWithError(
           new BridgeError("watchdog_timeout", msg, { retryable: false }),
           false,

@@ -401,7 +401,7 @@ describe("Anchor responseId & history divergence detection", () => {
     const user2: Message = { role: "user", content: "follow up", timestamp: 3 };
 
     const anchor: SessionAnchor = {
-      version: 1,
+      version: 2,
       acpSessionId: "sess-1",
       cwd: "/tmp",
       modelId: "gemini-4-neon",
@@ -422,5 +422,215 @@ describe("Anchor responseId & history divergence detection", () => {
     // Different ACP session ID in responseId is caught as diverged
     const otherAsst = { ...asst1, responseId: formatResponseId("sess-other", 1, 1) };
     expect(checkHistoryDivergence([user1, otherAsst, user2], anchor).status).toBe("diverged");
+
+    // Rewind to an earlier slice on the same ACP session is caught via lastResponseId
+    const anchorWithRid: SessionAnchor = {
+      ...anchor,
+      lastResponseId: formatResponseId("sess-1", 1, 2),
+    };
+    expect(checkHistoryDivergence([user1, asst1, user2], anchorWithRid).status).toBe("diverged");
+
+    // Post-/fork continuation allows the previous ACP session ID on the first turn after fork
+    const forkedAnchor: SessionAnchor = {
+      ...anchor,
+      acpSessionId: "sess-forked",
+      forkedFromSessionId: "sess-1",
+      lastResponseId: asst1.responseId,
+    };
+    expect(checkHistoryDivergence([user1, asst1, user2], forkedAnchor)).toEqual({ status: "ok" });
+  });
+
+  test("ignores ephemeral omo-senpi context wrappers, transient loop-guard reminders, and pruned toolResults", () => {
+    const wrappedUser1: Message = {
+      role: "user",
+      content:
+        "<omo-senpi-task>\nBackground task results...\n</omo-senpi-task>" +
+        "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>" +
+        "are interrupt and steer implemented?" +
+        "<system-reminder>\nThis is the first request of the session.\n</system-reminder>",
+      timestamp: 1,
+    };
+    const asstToolSlice = {
+      role: "assistant" as const,
+      content: [{ type: "toolCall" as const, id: "tc-1", name: "agy_read", arguments: {} }],
+      api: "antigravity-bridge",
+      provider: PROVIDER_ID,
+      model: "gemini-4-neon",
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse" as const,
+      responseId: formatResponseId("sess-1", 1, 1),
+      timestamp: 2,
+    };
+    const toolRes: Message = {
+      role: "toolResult",
+      toolCallId: "tc-1",
+      toolName: "agy_read",
+      content: [{ type: "text", text: "file contents" }],
+      isError: false,
+      timestamp: 3,
+    };
+    const loopGuardSteer: Message = {
+      role: "user",
+      content:
+        "<system-reminder> LOOP GUARD - NEAR-IDENTICAL TOOL CALLS: your last 5 calls to agy_read </system-reminder>",
+      timestamp: 4,
+    };
+    const asstFinal = {
+      ...asstToolSlice,
+      content: [{ type: "text" as const, text: "Yes — both interrupt and steer are implemented." }],
+      stopReason: "stop" as const,
+      responseId: formatResponseId("sess-1", 2, 1),
+      timestamp: 5,
+    };
+
+    const committedAnchor: SessionAnchor = {
+      version: 2,
+      acpSessionId: "sess-1",
+      cwd: "/repo",
+      modelId: "gemini-4-neon",
+      mode: "default",
+      turnCount: 2,
+      lastResponseId: asstFinal.responseId,
+      lastMessageFingerprint: fingerprintMessages([
+        wrappedUser1,
+        asstToolSlice,
+        toolRes,
+        loopGuardSteer,
+        asstFinal,
+      ]),
+      mcpFingerprint: "abc",
+      updatedAt: 5,
+    };
+
+    // Next turn: omo-senpi strips Turn 1's ephemeral XML wrappers, drops the transient loop-guard
+    // reminder, and prunes the old toolResult. Must NOT false-positive as diverged!
+    const cleanUser1: Message = {
+      role: "user",
+      content: "are interrupt and steer implemented?",
+      timestamp: 1,
+    };
+    const user2: Message = { role: "user", content: "ill test it now then!!", timestamp: 6 };
+
+    expect(
+      checkHistoryDivergence([cleanUser1, asstToolSlice, asstFinal, user2], committedAnchor),
+    ).toEqual({ status: "ok" });
+  });
+
+  test("tolerates trailing failed/aborted turns while still catching edits to the committed prefix", () => {
+    const mkAsst = (responseId: string, stopReason: "stop" | "aborted", text: string) => ({
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text }],
+      api: "antigravity-bridge",
+      provider: PROVIDER_ID,
+      model: "gemini-4-neon",
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason,
+      responseId,
+      timestamp: 0,
+    });
+    const user1: Message = { role: "user", content: "task one", timestamp: 1 };
+    const asst1 = mkAsst(formatResponseId("sess-1", 1, 1), "stop", "done one");
+    const user2: Message = { role: "user", content: "task two", timestamp: 3 };
+    // Turn 2 aborted mid-stream: never anchored, but Pi keeps it in history.
+    const abortedAsst2 = mkAsst(formatResponseId("sess-1", 2, 1), "aborted", "partial");
+    const user3: Message = { role: "user", content: "are you still there?", timestamp: 5 };
+
+    const anchor: SessionAnchor = {
+      version: 2,
+      acpSessionId: "sess-1",
+      cwd: "/repo",
+      modelId: "gemini-4-neon",
+      mode: "default",
+      turnCount: 1,
+      lastResponseId: asst1.responseId,
+      lastMessageFingerprint: fingerprintMessages([user1, asst1]),
+      mcpFingerprint: "abc",
+      updatedAt: 2,
+    };
+
+    // Unanchored failed turn trailing the committed slice must NOT false-positive.
+    expect(
+      checkHistoryDivergence([user1, asst1, user2, abortedAsst2, user3], anchor),
+    ).toEqual({ status: "ok" });
+
+    // Editing the committed prefix is still caught with the trailing failed turn present.
+    const editedUser1: Message = { role: "user", content: "tampered", timestamp: 1 };
+    expect(
+      checkHistoryDivergence([editedUser1, asst1, user2, abortedAsst2, user3], anchor).status,
+    ).toBe("diverged");
+
+    // Rewind that drops the committed slice entirely is caught.
+    expect(checkHistoryDivergence([user1, user2], anchor).status).toBe("diverged");
+    expect(checkHistoryDivergence([user1], anchor).status).toBe("diverged");
+  });
+
+  test("legacy v1 anchors (pre-0.1.4 fingerprint) are accepted once but stay session-checked", () => {
+    const user1: Message = { role: "user", content: "hello", timestamp: 1 };
+    const asst1 = {
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "hi" }],
+      api: "antigravity-bridge",
+      provider: PROVIDER_ID,
+      model: "gemini-4-neon",
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop" as const,
+      responseId: formatResponseId("sess-1", 1, 1),
+      timestamp: 2,
+    };
+    const toolRes: Message = {
+      role: "toolResult",
+      toolCallId: "tc-1",
+      toolName: "agy_read",
+      content: [{ type: "text", text: "file contents" }],
+      isError: false,
+      timestamp: 3,
+    };
+    const user2: Message = { role: "user", content: "follow up", timestamp: 4 };
+
+    // Written by 0.1.3: the old algorithm hashed toolResults and raw wrappers,
+    // so this fingerprint can never match the normalized v2 computation.
+    const legacyAnchor: SessionAnchor = {
+      version: 1,
+      acpSessionId: "sess-1",
+      cwd: "/tmp",
+      modelId: "gemini-4-neon",
+      mode: "default",
+      turnCount: 1,
+      lastMessageFingerprint: "4:deadbeefcafebabe",
+      mcpFingerprint: "abc",
+      updatedAt: 2,
+    };
+
+    // Upgrade path: accepted once so the next commit can write a v2 anchor.
+    expect(checkHistoryDivergence([user1, asst1, toolRes, user2], legacyAnchor)).toEqual({
+      status: "ok",
+    });
+
+    // Cross-branch detection still applies to legacy anchors.
+    const otherAsst = { ...asst1, responseId: formatResponseId("sess-other", 1, 1) };
+    expect(
+      checkHistoryDivergence([user1, otherAsst, toolRes, user2], legacyAnchor).status,
+    ).toBe("diverged");
   });
 });
