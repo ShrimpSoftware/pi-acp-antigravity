@@ -8,6 +8,8 @@ import {
   defaultConfig,
   findConfigOptionSpec,
   formatConfigValue,
+  getIgnoredProjectConfigKeys,
+  isProjectScopedKeyAllowed,
   parseConfigOptionValue,
   resetConfigOption,
   saveConfigOption,
@@ -160,6 +162,7 @@ export function formatConfigList(config: BridgeConfig, env: NodeJS.ProcessEnv = 
     const markers: string[] = [];
     if (current !== def) markers.push("modified");
     if (envSet) markers.push(`env:${spec.env}`);
+    if (spec.globalOnly) markers.push("global-only");
     if (spec.requiresRestart) markers.push("restart");
     const suffix = markers.length > 0 ? ` [${markers.join(", ")}]` : "";
     lines.push(`  ${spec.key} = ${current}${suffix}`);
@@ -186,6 +189,7 @@ export function formatSingleConfigOption(
     `${spec.key} = ${formatConfigValue(config[spec.key])}`,
     `  Default:     ${formatConfigValue(defaults[spec.key])}`,
     `  Type:        ${constraint}`,
+    `  Scope:       ${spec.globalOnly ? "global-only (ignored in .pi/antigravity-bridge.json for security)" : "global or project"}`,
     `  Env var:     ${spec.env}${envVal ? ` (active override: ${envVal})` : ""}`,
     `  Description: ${spec.description}`,
   ];
@@ -213,6 +217,7 @@ function extractScopeAndArgs(tokens: readonly string[]): { scope: ConfigScope; a
 export async function runDoctorReport(
   manager: BridgeSessionManager,
   tasksWidget: TasksWidgetController,
+  cwd = process.cwd(),
 ): Promise<string> {
   const lines: string[] = ["Antigravity Bridge Doctor", "=".repeat(32)];
 
@@ -297,6 +302,12 @@ export async function runDoctorReport(
   lines.push(
     `[INFO] Logger: debug=${manager.logger.isDebug}, errors=${logStats.errors}, warnings=${logStats.warnings}, path=${logStats.currentFile}`,
   );
+  const ignoredProjectKeys = getIgnoredProjectConfigKeys({ cwd });
+  if (ignoredProjectKeys.length > 0) {
+    lines.push(
+      `[WARN] Project config (.pi/antigravity-bridge.json) contains global-only key(s) ignored for security: ${ignoredProjectKeys.join(", ")}`,
+    );
+  }
 
   return lines.join("\n");
 }
@@ -313,6 +324,14 @@ async function applySetOption(
   const parsed = parseConfigOptionValue(rawKey, rawValue);
   if (!parsed.ok) {
     notify(parsed.error, "error");
+    return;
+  }
+
+  if (scope === "project" && !isProjectScopedKeyAllowed(parsed.spec.key)) {
+    notify(
+      `Option "${parsed.spec.key}" is global-only for security and cannot be saved to project config (.pi/antigravity-bridge.json). Set it globally with \`/agy set ${parsed.spec.key} ${rawValue}\` or via ${parsed.spec.env}.`,
+      "error",
+    );
     return;
   }
 
@@ -351,7 +370,11 @@ async function interactiveConfigEditor(
   notify: (msg: string, level?: "info" | "warning" | "error") => void,
   configOptions?: CommandConfigOptions,
 ): Promise<void> {
-  const labels = CONFIG_OPTION_SPECS.map(
+  const specs =
+    scope === "project"
+      ? CONFIG_OPTION_SPECS.filter((s) => isProjectScopedKeyAllowed(s.key))
+      : CONFIG_OPTION_SPECS;
+  const labels = specs.map(
     (s) => `${s.key} = ${formatConfigValue(manager.config[s.key])}  (${s.description})`,
   );
   const picked = await ctx.ui.select(
@@ -360,7 +383,7 @@ async function interactiveConfigEditor(
   );
   if (!picked) return;
   const idx = labels.indexOf(picked);
-  const spec = idx >= 0 ? CONFIG_OPTION_SPECS[idx] : undefined;
+  const spec = idx >= 0 ? specs[idx] : undefined;
   if (!spec) return;
 
   let nextRaw: string | undefined;
@@ -406,7 +429,7 @@ export async function handleAgyCommand(
   switch (sub) {
     case "doctor": {
       notify("Running Antigravity bridge doctor...", "info");
-      const report = await runDoctorReport(manager, tasksWidget);
+      const report = await runDoctorReport(manager, tasksWidget, ctx.cwd);
       notify(report, "info");
       return;
     }

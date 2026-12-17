@@ -19,6 +19,13 @@ export interface ConfigOptionSpec<K extends ConfigKey = ConfigKey> {
   readonly min?: number;
   readonly max?: number;
   readonly requiresRestart?: boolean;
+  /**
+   * Security-sensitive options that cannot be overridden from project-local
+   * `.pi/antigravity-bridge.json` files (prevents untrusted git repositories
+   * from executing arbitrary binaries, expanding filesystem access, or weakening
+   * permission policies).
+   */
+  readonly globalOnly?: boolean;
 }
 
 const VALID_MODES = new Set<AgyExecutionMode>(["default", "accept-edits", "auto", "plan"]);
@@ -31,6 +38,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_MODE",
     values: ["default", "accept-edits", "auto", "plan"],
     description: "ACP execution mode synced live across warm sessions",
+    globalOnly: true,
   },
   {
     key: "headlessPermissionPolicy",
@@ -38,6 +46,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_HEADLESS_PERMISSION",
     values: ["fail-closed", "allow-safe"],
     description: "Permission policy when running headless via RPC without interactive UI",
+    globalOnly: true,
   },
   {
     key: "hybridMcp",
@@ -64,6 +73,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_BIN",
     description: "Path or executable name for the official unmodified agy CLI",
     requiresRestart: true,
+    globalOnly: true,
   },
   {
     key: "additionalDirs",
@@ -71,6 +81,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_ADD_DIRS",
     description: "Additional workspace directories passed via --add-dir (comma-separated, or 'none')",
     requiresRestart: true,
+    globalOnly: true,
   },
   {
     key: "disableTelemetry",
@@ -90,6 +101,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     type: "string",
     env: "PI_AGY_LOG_DIR",
     description: "Directory for redacted NDJSON bridge logs",
+    globalOnly: true,
   },
   {
     key: "toolBatchDebounceMs",
@@ -179,6 +191,14 @@ for (const spec of CONFIG_OPTION_SPECS) {
   // Also allow kebab-case aliases (e.g. hybrid-mcp -> hybridMcp)
   const kebab = spec.key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
   SPEC_BY_NORMALIZED.set(kebab, spec);
+}
+
+export const GLOBAL_ONLY_CONFIG_KEYS: ReadonlySet<ConfigKey> = new Set(
+  CONFIG_OPTION_SPECS.filter((spec) => spec.globalOnly).map((spec) => spec.key),
+);
+
+export function isProjectScopedKeyAllowed(key: ConfigKey): boolean {
+  return !GLOBAL_ONLY_CONFIG_KEYS.has(key);
 }
 
 export function findConfigOptionSpec(rawKey: string): ConfigOptionSpec | undefined {
@@ -387,6 +407,11 @@ export function saveConfigOption(options: {
 }): SaveConfigOptionResult {
   const scope = options.scope ?? "global";
   const spec = findConfigOptionSpec(options.key)!;
+  if (scope === "project" && !isProjectScopedKeyAllowed(spec.key)) {
+    throw new Error(
+      `Option "${spec.key}" is global-only for security and cannot be saved to project config (.pi/antigravity-bridge.json). Set it globally with \`/agy set ${spec.key} <value>\` or via ${spec.env}.`,
+    );
+  }
   const filePath = resolveConfigFilePath(scope, { cwd: options.cwd, homeDir: options.homeDir });
   const existing = (readJsonFile(filePath) ?? {}) as Record<string, unknown>;
   const updated: Record<string, unknown> = {
@@ -441,21 +466,28 @@ export function resetConfigOption(options: {
   return { filePath, config, removedKeys };
 }
 
-function applyLayer(target: BridgeConfig, layer: PartialConfigFile | undefined): BridgeConfig {
+function applyLayer(
+  target: BridgeConfig,
+  layer: PartialConfigFile | undefined,
+  options: { allowGlobalOnly?: boolean } = {},
+): BridgeConfig {
   if (!layer) return target;
+  const allowGlobalOnly = options.allowGlobalOnly ?? true;
   const next = { ...target };
 
-  if (typeof layer.agyBin === "string" && layer.agyBin.trim()) {
-    next.agyBin = layer.agyBin.trim();
-  }
-  if (typeof layer.mode === "string" && VALID_MODES.has(layer.mode as AgyExecutionMode)) {
-    next.mode = layer.mode as AgyExecutionMode;
-  }
-  if (
-    typeof layer.headlessPermissionPolicy === "string" &&
-    VALID_HEADLESS_POLICIES.has(layer.headlessPermissionPolicy as HeadlessPermissionPolicy)
-  ) {
-    next.headlessPermissionPolicy = layer.headlessPermissionPolicy as HeadlessPermissionPolicy;
+  if (allowGlobalOnly) {
+    if (typeof layer.agyBin === "string" && layer.agyBin.trim()) {
+      next.agyBin = layer.agyBin.trim();
+    }
+    if (typeof layer.mode === "string" && VALID_MODES.has(layer.mode as AgyExecutionMode)) {
+      next.mode = layer.mode as AgyExecutionMode;
+    }
+    if (
+      typeof layer.headlessPermissionPolicy === "string" &&
+      VALID_HEADLESS_POLICIES.has(layer.headlessPermissionPolicy as HeadlessPermissionPolicy)
+    ) {
+      next.headlessPermissionPolicy = layer.headlessPermissionPolicy as HeadlessPermissionPolicy;
+    }
   }
 
   const hybridMcp = parseBool(layer.hybridMcp);
@@ -494,20 +526,39 @@ function applyLayer(target: BridgeConfig, layer: PartialConfigFile | undefined):
   const debug = parseBool(layer.debug);
   if (debug !== undefined) next.debug = debug;
 
-  if (typeof layer.logDir === "string" && layer.logDir.trim()) {
+  if (allowGlobalOnly && typeof layer.logDir === "string" && layer.logDir.trim()) {
     next.logDir = layer.logDir.trim();
   }
 
   const maxMirrorOutputBytes = parsePositiveInt(layer.maxMirrorOutputBytes, 1024, 256 * 1024);
   if (maxMirrorOutputBytes !== undefined) next.maxMirrorOutputBytes = maxMirrorOutputBytes;
 
-  const additionalDirs = parseStringList(layer.additionalDirs);
-  if (additionalDirs !== undefined) next.additionalDirs = additionalDirs;
+  if (allowGlobalOnly) {
+    const additionalDirs = parseStringList(layer.additionalDirs);
+    if (additionalDirs !== undefined) next.additionalDirs = additionalDirs;
+  }
 
   const disableTelemetry = parseBool(layer.disableTelemetry);
   if (disableTelemetry !== undefined) next.disableTelemetry = disableTelemetry;
 
   return next;
+}
+
+/**
+ * Returns any security-sensitive global-only keys present in the workspace's
+ * `.pi/antigravity-bridge.json` that `loadConfig()` intentionally ignores.
+ */
+export function getIgnoredProjectConfigKeys(options: { cwd?: string; homeDir?: string } = {}): ConfigKey[] {
+  const projectPath = resolveConfigFilePath("project", options);
+  const layer = readJsonFile(projectPath);
+  if (!layer) return [];
+  const ignored: ConfigKey[] = [];
+  for (const key of GLOBAL_ONLY_CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(layer, key)) {
+      ignored.push(key);
+    }
+  }
+  return ignored;
 }
 
 export interface LoadConfigOptions {
@@ -525,29 +576,33 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
   const projectPath = resolveConfigFilePath("project", { homeDir, cwd });
 
   let config = defaultConfig(homeDir);
-  config = applyLayer(config, readJsonFile(globalPath));
-  config = applyLayer(config, readJsonFile(projectPath));
-  config = applyLayer(config, {
-    agyBin: env.PI_AGY_BIN,
-    mode: env.PI_AGY_MODE,
-    headlessPermissionPolicy: env.PI_AGY_HEADLESS_PERMISSION,
-    hybridMcp: env.PI_AGY_HYBRID_MCP,
-    mcpExcludeTools: env.PI_AGY_MCP_EXCLUDE,
-    mcpIncludeOnlyTools: env.PI_AGY_MCP_INCLUDE_ONLY,
-    idleReleaseMs: env.PI_AGY_IDLE_RELEASE_MS,
-    watchdogIdleMs: env.PI_AGY_WATCHDOG_IDLE_MS,
-    watchdogBusyMs: env.PI_AGY_WATCHDOG_BUSY_MS,
-    mcpPreDetachMs: env.PI_AGY_MCP_PRE_DETACH_MS,
-    mcpProgressIntervalMs: env.PI_AGY_MCP_PROGRESS_MS,
-    toolBatchDebounceMs: env.PI_AGY_BATCH_DEBOUNCE_MS,
-    toolBatchMaxMs: env.PI_AGY_BATCH_MAX_MS,
-    maxFrameBytes: env.PI_AGY_MAX_FRAME_BYTES,
-    debug: env.PI_AGY_DEBUG,
-    logDir: env.PI_AGY_LOG_DIR,
-    maxMirrorOutputBytes: env.PI_AGY_MAX_MIRROR_BYTES,
-    additionalDirs: env.PI_AGY_ADD_DIRS,
-    disableTelemetry: env.PI_AGY_DISABLE_TELEMETRY,
-  });
+  config = applyLayer(config, readJsonFile(globalPath), { allowGlobalOnly: true });
+  config = applyLayer(config, readJsonFile(projectPath), { allowGlobalOnly: false });
+  config = applyLayer(
+    config,
+    {
+      agyBin: env.PI_AGY_BIN,
+      mode: env.PI_AGY_MODE,
+      headlessPermissionPolicy: env.PI_AGY_HEADLESS_PERMISSION,
+      hybridMcp: env.PI_AGY_HYBRID_MCP,
+      mcpExcludeTools: env.PI_AGY_MCP_EXCLUDE,
+      mcpIncludeOnlyTools: env.PI_AGY_MCP_INCLUDE_ONLY,
+      idleReleaseMs: env.PI_AGY_IDLE_RELEASE_MS,
+      watchdogIdleMs: env.PI_AGY_WATCHDOG_IDLE_MS,
+      watchdogBusyMs: env.PI_AGY_WATCHDOG_BUSY_MS,
+      mcpPreDetachMs: env.PI_AGY_MCP_PRE_DETACH_MS,
+      mcpProgressIntervalMs: env.PI_AGY_MCP_PROGRESS_MS,
+      toolBatchDebounceMs: env.PI_AGY_BATCH_DEBOUNCE_MS,
+      toolBatchMaxMs: env.PI_AGY_BATCH_MAX_MS,
+      maxFrameBytes: env.PI_AGY_MAX_FRAME_BYTES,
+      debug: env.PI_AGY_DEBUG,
+      logDir: env.PI_AGY_LOG_DIR,
+      maxMirrorOutputBytes: env.PI_AGY_MAX_MIRROR_BYTES,
+      additionalDirs: env.PI_AGY_ADD_DIRS,
+      disableTelemetry: env.PI_AGY_DISABLE_TELEMETRY,
+    },
+    { allowGlobalOnly: true },
+  );
 
   if (config.toolBatchMaxMs < config.toolBatchDebounceMs) {
     config = { ...config, toolBatchMaxMs: config.toolBatchDebounceMs };

@@ -290,7 +290,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 // Re-export core building blocks for programmatic use & verification
 export {
   CONFIG_OPTION_SPECS,
+  GLOBAL_ONLY_CONFIG_KEYS,
   defaultConfig,
+  getIgnoredProjectConfigKeys,
+  isProjectScopedKeyAllowed,
   loadConfig,
   parseConfigOptionValue,
   resetConfigOption,

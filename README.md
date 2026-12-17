@@ -113,11 +113,13 @@ Example commands:
 
 ```text
 /agy set mode accept-edits
-/agy set headlessPermissionPolicy allow-safe --project
-/agy set mcpExcludeTools eval,memory
+/agy set headlessPermissionPolicy allow-safe
+/agy set mcpExcludeTools eval,memory --project
 /agy set debug true
 /agy reset debug
 ```
+
+> **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, and `mode`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`, preventing untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, or weakening permission defaults.
 
 ---
 
