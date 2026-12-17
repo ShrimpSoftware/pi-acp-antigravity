@@ -1,5 +1,4 @@
 import {
-  getCurrentTools,
   type Api,
   type AssistantMessageEventStream,
   type Context,
@@ -7,6 +6,7 @@ import {
   type SimpleStreamOptions,
   type Tool,
 } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "../tools/pi-compat.js";
 import { AcpClient, type AcpClientHandlers } from "../acp/client.js";
 import { buildAgyAcpArgs, spawnAgyAcpProcess, type ManagedAcpProcess } from "../acp/process.js";
 import type {
@@ -80,7 +80,7 @@ export interface BridgeSessionManagerOptions {
   tasksWidget?: TasksWidgetController;
   transportFactory?: AcpTransportFactory;
   onAnchorUpdate?: (anchor: SessionAnchor) => void;
-  getPersistedAnchor?: () => SessionAnchor | undefined;
+  getPersistedAnchor?: () => SessionAnchor | undefined | Promise<SessionAnchor | undefined>;
   getWorkingDirectory?: () => string;
 }
 
@@ -452,7 +452,7 @@ export class BridgeSessionManager {
       : { bridged: [], excludedNative: [], omissions: [], fingerprint: "disabled" };
 
     // 4. Divergence check against persisted or in-memory anchor
-    const persistedAnchor = existing?.anchor ?? this.options.getPersistedAnchor?.();
+    const persistedAnchor = existing?.anchor ?? (await this.options.getPersistedAnchor?.());
     const divergence = checkHistoryDivergence(context.messages, persistedAnchor);
     if (divergence.status === "diverged") {
       writer.fail(new BridgeError("session_diverged", divergence.reason, { retryable: false }), false);

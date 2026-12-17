@@ -43,10 +43,12 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     logger,
     tasksWidget,
     getWorkingDirectory: () => latestCtx?.cwd ?? process.cwd(),
-    getPersistedAnchor: () => {
+    getPersistedAnchor: async () => {
       try {
-        const entries = latestCtx?.sessionManager.getBranch();
-        return entries ? findLatestAnchorFromEntries(entries) : undefined;
+        const sm = latestCtx?.sessionManager as { getBranch?: () => unknown } | undefined;
+        const raw = sm?.getBranch?.();
+        const entries = raw instanceof Promise ? await raw : raw;
+        return Array.isArray(entries) ? findLatestAnchorFromEntries(entries) : undefined;
       } catch {
         return undefined;
       }

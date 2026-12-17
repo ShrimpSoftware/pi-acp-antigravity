@@ -2,6 +2,15 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.2] - 2026-12-17
+
+### Fixed
+- **omo (senpi) compatibility: extension failed to load with `Export named 'formatReadLineRange' not found in module '@earendil-works/pi-coding-agent'`.** senpi resolves extension imports of `@earendil-works/pi-coding-agent` / `@earendil-works/pi-ai` through a virtual module map that omits a handful of upstream helpers. Moved the two affected helpers (`formatReadLineRange`, `getCurrentTools`) to dependency-free local equivalents (`src/tools/pi-compat.ts`) so the extension loads identically on pi standalone, pi RPC, and omo.
+- **`SessionManager.getBranch()` returns a Promise under omo.** `getPersistedAnchor` now accepts sync-or-Promise branch results and awaits them, so anchor persistence works on both pi (sync) and omo (async) without tripping the legacy-sync warning.
+
+### Tests
+- Added `test/regression/omo-compat.test.ts`: scans the emitted `dist/` and fails if any named import is introduced that senpi's virtual module map does not provide, preventing recurrence of the omo load failure.
+
 ## [0.1.1] - 2026-12-17
 
 ### Security

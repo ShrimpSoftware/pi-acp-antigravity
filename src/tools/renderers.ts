@@ -1,6 +1,5 @@
 import path from "node:path";
 import {
-  formatReadLineRange,
   getLanguageFromPath,
   highlightCode,
   renderDiff,
@@ -10,6 +9,7 @@ import {
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Text, type Component } from "@earendil-works/pi-tui";
+import { formatReadLineRange } from "./pi-compat.js";
 import type { MirrorToolName, NormalizedMirrorArgs } from "./mirror-normalize.js";
 import type { MirrorToolDetails } from "./mirror-registry.js";
 
