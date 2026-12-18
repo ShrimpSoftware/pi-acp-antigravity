@@ -29,6 +29,7 @@ import {
 } from "../mcp/classifier.js";
 import { HybridMcpServer } from "../mcp/server.js";
 import {
+  collectSystemText,
   extractSystemContextBlocks,
   fingerprintContextBlocks,
   formatContextBlocks,
@@ -588,7 +589,10 @@ export class BridgeSessionManager {
     const names = this.activeConfig.contextBlocks;
     if (names.length === 0) return undefined;
 
-    const blocks = extractSystemContextBlocks(context.systemPrompt, names);
+    const blocks = extractSystemContextBlocks(
+      collectSystemText(context.systemPrompt, context.messages),
+      names,
+    );
     if (blocks.length === 0) return undefined;
 
     const fingerprint = fingerprintContextBlocks(blocks);
@@ -737,7 +741,7 @@ export class BridgeSessionManager {
       if (params.resumeSessionId) {
         try {
           sessionState = await transport.client.sessionResume(
-            { sessionId: params.resumeSessionId, cwd: params.cwd, mcpServers },
+            { sessionId: params.resumeSessionId, cwd: params.cwd, mcpServers, ...sessionMeta },
             params.signal,
           );
         } catch (err) {

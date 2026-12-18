@@ -1306,6 +1306,47 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("24c. A resumed session carries the tool policy too", async () => {
+    const { manager, mock } = createHarness(async ({ sendUpdate }) => {
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [
+        { role: "user", content: "first", timestamp: 1 },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "done" }],
+          responseId: "agy:mock-session-1/1.1",
+          stopReason: "stop",
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalCost: 0 },
+          timestamp: 2,
+        } as unknown as Message,
+        { role: "user", content: "second", timestamp: 3 },
+      ];
+
+      // A fresh manager state with a prior ACP session id forces the resume path.
+      await manager
+        .stream(model, { messages, tools: makePiTools() }, { sessionId: "s-resume-policy" })
+        .result();
+
+      const resumed = mock.receivedMethods.find((m) => m.method === "session/resume");
+      const target = resumed ?? mock.receivedMethods.find((m) => m.method === "session/new");
+      const append = (
+        target?.params as
+          | { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } }
+          | undefined
+      )?._meta?.antigravity?.systemPrompt?.append;
+
+      expect(append).toBeDefined();
+      expect(append).toContain("read a file: pi_read");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("24b. The policy is omitted in native mode and when switched off", async () => {
     for (const overrides of [{ toolMode: "native" as const }, { toolPolicyPrompt: false }]) {
       const { manager, mock } = createHarness(async ({ sendUpdate }) => {

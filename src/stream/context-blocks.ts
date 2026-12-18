@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { Message } from "@earendil-works/pi-ai";
 
 /**
  * omo/senpi inject their standing context (persona, agreements, memory projections,
@@ -47,6 +48,43 @@ function matchBlock(systemPrompt: string, name: string): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * The system prompt reaches a provider either as `context.systemPrompt` or, on modern
+ * transcripts, as the leading system message (later system messages append to it), so
+ * both are searched for the allowlisted blocks.
+ */
+export function collectSystemText(
+  systemPrompt: string | undefined,
+  messages: readonly Message[] = [],
+): string {
+  const parts: string[] = [];
+  if (systemPrompt) parts.push(systemPrompt);
+
+  for (const message of messages) {
+    if (message?.role !== "system") continue;
+    const content = (message as { content?: unknown }).content;
+    if (typeof content === "string") {
+      parts.push(content);
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part && typeof part === "object" && (part as { type?: string }).type === "text") {
+          const text = (part as { text?: unknown }).text;
+          if (typeof text === "string") parts.push(text);
+        }
+      }
+    }
+
+    const sections = (message as { sections?: Record<string, string | null> }).sections;
+    if (sections) {
+      for (const value of Object.values(sections)) {
+        if (typeof value === "string") parts.push(value);
+      }
+    }
+  }
+
+  return parts.join("\n\n");
 }
 
 export function extractSystemContextBlocks(

@@ -174,6 +174,7 @@ export interface AcpSessionResumeParams {
   sessionId: string;
   cwd: string;
   mcpServers: AcpMcpServerHttp[];
+  _meta?: AcpSessionMeta;
 }
 
 export interface AcpSessionForkParams {

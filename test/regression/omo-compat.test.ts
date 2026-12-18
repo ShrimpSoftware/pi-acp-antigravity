@@ -2,6 +2,61 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Message, Tool } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "../../src/tools/pi-compat.js";
+import { collectSystemText, extractSystemContextBlocks } from "../../src/stream/context-blocks.js";
+
+const mkTool = (name: string): Tool =>
+  ({ name, description: name, parameters: { type: "object", properties: {} } }) as unknown as Tool;
+
+describe("omo transcript shape", () => {
+  test("reads the toolset from system-message toolsAdded/toolsRemoved, not a `tools` field", () => {
+    const messages = [
+      {
+        role: "system",
+        content: "base prompt",
+        toolsAdded: [mkTool("read"), mkTool("bash"), mkTool("todo")],
+        timestamp: 0,
+      },
+      { role: "user", content: "hi", timestamp: 1 },
+      {
+        role: "system",
+        content: "",
+        toolsAdded: [mkTool("memory")],
+        toolsRemoved: [{ name: "bash" }],
+        timestamp: 2,
+      },
+    ] as unknown as Message[];
+
+    expect(getCurrentTools(messages).map((t) => t.name)).toEqual(["read", "todo", "memory"]);
+  });
+
+  test("an empty toolset would strand the bridge, so a legacy `tools` array still resolves", () => {
+    const legacy = [
+      { role: "system", content: "base", tools: [mkTool("read")], timestamp: 0 },
+    ] as unknown as Message[];
+    expect(getCurrentTools(legacy).map((t) => t.name)).toEqual(["read"]);
+    expect(getCurrentTools([{ role: "user", content: "hi", timestamp: 1 }] as Message[])).toEqual([]);
+  });
+
+  test("standing context is found in the leading system message, not only context.systemPrompt", () => {
+    const messages = [
+      {
+        role: "system",
+        content: [
+          { type: "text", text: "BASE_PROMPT_NEVER_REPLAYED" },
+          { type: "text", text: "<agreements>\n- keep it short\n</agreements>" },
+        ],
+        timestamp: 0,
+      },
+      { role: "user", content: "hi", timestamp: 1 },
+    ] as unknown as Message[];
+
+    const haystack = collectSystemText(undefined, messages);
+    const blocks = extractSystemContextBlocks(haystack, ["agreements"]);
+    expect(blocks).toEqual([{ name: "agreements", text: "- keep it short" }]);
+  });
+});
 
 /**
  * omo (senpi) loads extensions through a virtual module map for

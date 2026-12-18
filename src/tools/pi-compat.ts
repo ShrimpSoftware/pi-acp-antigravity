@@ -39,18 +39,40 @@ function toFiniteNumber(value: unknown): number | undefined {
 
 type TranscriptMessageLike = {
   role?: unknown;
+  /** Legacy transcripts carried the whole set on one message. */
   tools?: Tool[];
-  toolCalls?: unknown;
+  toolsAdded?: Tool[];
+  toolsRemoved?: { name?: string }[];
 };
 
 /**
- * Matches upstream pi-ai `getCurrentTools(messages)`: walks the transcript from the
- * most recent message backwards and returns the tool declaration list carried by the
- * latest tool/system boundary message. Falls back to an empty list when the
- * transcript shape is older/does not carry tools (the caller then uses
- * `context.tools`).
+ * Matches upstream pi-ai `getCurrentTools(messages)`: the active toolset is declared
+ * across system messages through `toolsAdded`/`toolsRemoved`, so replaying them in
+ * order yields the current set. There is no `tools` field on `SystemMessage`; reading
+ * one finds nothing on any modern transcript, which silently leaves the bridge with an
+ * empty catalog (no tools offered to Antigravity, and no tool policy). The legacy
+ * `tools` array is still honored for older hosts.
  */
 export function getCurrentTools(messages: readonly Message[]): Tool[] {
+  const tools = new Map<string, Tool>();
+
+  for (const raw of messages) {
+    const message = raw as TranscriptMessageLike;
+    if (message?.role !== "system") continue;
+
+    for (const removed of message.toolsRemoved ?? []) {
+      if (removed?.name) tools.delete(removed.name);
+    }
+    for (const added of message.toolsAdded ?? []) {
+      if (added?.name) tools.set(added.name, added);
+    }
+    for (const legacy of message.tools ?? []) {
+      if (legacy?.name) tools.set(legacy.name, legacy);
+    }
+  }
+
+  if (tools.size > 0) return [...tools.values()];
+
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i] as TranscriptMessageLike;
     if (Array.isArray(message?.tools) && message.tools.length > 0) {

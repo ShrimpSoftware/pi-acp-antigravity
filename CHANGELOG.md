@@ -2,6 +2,13 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Under omo, the bridge saw an empty Pi toolset, so nothing worked.** `getCurrentTools()` looked for a `tools` array on a transcript message, but pi-ai declares the active toolset across system messages through `toolsAdded` / `toolsRemoved` - there is no `tools` field on `SystemMessage`. On any modern transcript the shim returned nothing and `context.tools` was not set either, so no Pi tools were bridged, the loopback MCP server had an empty catalog, and `toolPolicyPrompt` sent no policy (it is skipped when nothing is bridged). Antigravity was left with only its own tools, which is why `ulw` looked dead: the model received omo's directive but had no `todo`, `task` or `memory` tools to honour it with. The shim now replays `toolsAdded`/`toolsRemoved` like upstream, keeping the legacy `tools` array as a fallback.
+- **Standing context blocks are found in the leading system message.** `contextBlocks` only searched `context.systemPrompt`, but on modern transcripts the system prompt *is* the leading system message, so omo's memory and agreements were never forwarded. Both sources (and system-message `sections`) are now searched.
+- **A resumed ACP session kept its tool policy.** The policy rode only on `session/new`, so a session restored through `session/resume` - after an idle worker release or a reconnect - ran without it and drifted back to Antigravity's own tools.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
