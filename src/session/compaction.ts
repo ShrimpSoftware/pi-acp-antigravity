@@ -1,4 +1,10 @@
-import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
+import type {
+  Api,
+  AssistantMessageEventStream,
+  Context,
+  Model,
+  SimpleStreamOptions,
+} from "@earendil-works/pi-ai";
 import type {
   ExtensionContext,
   SessionBeforeCompactEvent,
@@ -43,8 +49,37 @@ export interface CompactionModelRegistry {
   streamSimple?(
     model: Model<Api>,
     context: Context,
-    options?: { signal?: AbortSignal },
+    options?: SimpleStreamOptions,
   ): AssistantMessageEventStream;
+}
+
+/**
+ * The host's request options, made fit for the model that actually answers.
+ *
+ * Everything the host chose for the request is forwarded as-is: the session id (some
+ * providers route or cache on it - opencode rejects a request without its
+ * `x-opencode-session` header), cache retention, payload and transport hooks,
+ * telemetry, cwd, and anything a newer host adds. Only what was resolved for the
+ * Antigravity model is changed:
+ *
+ * - `apiKey` / `headers` are the Antigravity provider's request auth. The registry
+ *   resolves the target model's own credentials when these are absent; forwarding
+ *   them would send the wrong auth to another provider.
+ * - `maxTokens` was sized for the Antigravity model, so it is capped at the target's.
+ * - `reasoning` is dropped for a target that has no reasoning support.
+ */
+export function toDelegatedOptions(
+  options: SimpleStreamOptions | undefined,
+  target: Model<Api>,
+): SimpleStreamOptions | undefined {
+  if (!options) return undefined;
+  const { apiKey: _apiKey, headers: _headers, ...rest } = options;
+  const forwarded: SimpleStreamOptions = { ...rest };
+  if (typeof forwarded.maxTokens === "number" && target.maxTokens > 0) {
+    forwarded.maxTokens = Math.min(forwarded.maxTokens, target.maxTokens);
+  }
+  if (!target.reasoning) delete forwarded.reasoning;
+  return forwarded;
 }
 
 export function parseModelRef(ref: string): { provider: string; modelId: string } | undefined {
@@ -91,7 +126,7 @@ export function delegateAuxiliaryStream(
   registry: CompactionModelRegistry | undefined,
   ref: string,
   context: Context,
-  signal?: AbortSignal,
+  options?: SimpleStreamOptions,
 ): AuxiliaryDelegation {
   const check = checkCompactionModel(registry, ref);
   if (!check.ok) return { ok: false, reason: check.reason };
@@ -99,7 +134,7 @@ export function delegateAuxiliaryStream(
     return { ok: false, reason: "This Pi host does not expose modelRegistry.streamSimple()." };
   }
   try {
-    const stream = registry.streamSimple(check.model, context, signal ? { signal } : undefined);
+    const stream = registry.streamSimple(check.model, context, toDelegatedOptions(options, check.model));
     return { ok: true, stream, ref };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };

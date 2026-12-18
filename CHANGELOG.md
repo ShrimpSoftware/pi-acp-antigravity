@@ -2,6 +2,11 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.3] - 2026-12-18
+
+### Fixed
+- **The compaction model now receives the host's full request options.** The delegated summary was sent with only an abort signal, so everything the host chose for the request was dropped. opencode rejected it outright (`MissingSessionID: Request is missing x-opencode-session`, since Pi derives that header from `options.sessionId`), and every other provider silently lost its session routing, cache retention, output limit, reasoning level and payload hooks. The host's options are now forwarded as-is, apart from three adjustments: the Antigravity provider's `apiKey` and `headers` are removed so the compaction model's own credentials are resolved, `maxTokens` is capped at that model's limit, and `reasoning` is dropped for a model without reasoning support. This works for any provider without provider-specific handling.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

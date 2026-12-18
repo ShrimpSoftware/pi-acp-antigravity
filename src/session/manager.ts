@@ -396,7 +396,7 @@ export class BridgeSessionManager {
         this.options.getModelRegistry?.(),
         ref,
         context,
-        options?.signal,
+        options,
       );
       if (delegated.ok) {
         // warn, not info: info is debug-gated, and a request answered by a different

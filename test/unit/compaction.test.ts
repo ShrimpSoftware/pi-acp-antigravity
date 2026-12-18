@@ -9,6 +9,7 @@ import {
   listCompactionCandidates,
   parseModelRef,
   pickCompactionModel,
+  toDelegatedOptions,
 } from "../../src/session/compaction.js";
 import { defaultConfig } from "../../src/config.js";
 import { PROVIDER_ID } from "../../src/types.js";
@@ -150,21 +151,53 @@ describe("session_before_compact hook", () => {
 describe("auxiliary request delegation", () => {
   const context = { messages: [] } as unknown as Context;
 
-  test("streams through the configured model's own provider instead of an API-key route", () => {
-    const calls: Array<{ model: unknown; signal?: AbortSignal }> = [];
+  test("forwards the host's request options to the model's own provider, minus Antigravity's auth", () => {
+    const calls: Array<{ model: unknown; options?: Record<string, unknown> }> = [];
     const sentinel = { kind: "stream" };
     const registry = fakeRegistry({
-      streamSimple: (model: unknown, _ctx: Context, options?: { signal?: AbortSignal }) => {
-        calls.push({ model, signal: options?.signal });
+      streamSimple: (model: unknown, _ctx: Context, options?: Record<string, unknown>) => {
+        calls.push({ model, options });
         return sentinel;
       },
     });
     const signal = new AbortController().signal;
+    const onPayload = () => undefined;
 
-    const result = delegateAuxiliaryStream(registry, "openai/gpt-x", context, signal);
+    // What senpi's createSummaryRequestOptions hands the provider.
+    const result = delegateAuxiliaryStream(registry, "openai/gpt-x", context, {
+      signal,
+      sessionId: "0194a1b2-summary",
+      cacheRetention: "none",
+      onPayload,
+      apiKey: "antigravity-key",
+      headers: { "x-antigravity": "1" },
+    } as never);
 
     expect(result).toEqual({ ok: true, stream: sentinel as never, ref: "openai/gpt-x" });
-    expect(calls).toEqual([{ model: openaiModel, signal }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.model).toBe(openaiModel);
+    // Routing/caching providers need these; opencode rejects a request without the session.
+    expect(calls[0]!.options).toEqual({
+      signal,
+      sessionId: "0194a1b2-summary",
+      cacheRetention: "none",
+      onPayload,
+    });
+  });
+
+  test("fits the size and reasoning options to the model that answers", () => {
+    const small = { provider: "opencode-go", id: "flash", maxTokens: 8192, reasoning: false };
+    expect(
+      toDelegatedOptions({ maxTokens: 65536, reasoning: "high", sessionId: "s" } as never, small as never),
+    ).toEqual({ maxTokens: 8192, sessionId: "s" });
+
+    const big = { provider: "anthropic", id: "opus", maxTokens: 128000, reasoning: true };
+    expect(toDelegatedOptions({ maxTokens: 16000, reasoning: "high" } as never, big as never)).toEqual({
+      maxTokens: 16000,
+      reasoning: "high",
+    });
+
+    expect(toDelegatedOptions(undefined, big as never)).toBeUndefined();
   });
 
   test("refuses to delegate back to Antigravity or to an unusable model", () => {
