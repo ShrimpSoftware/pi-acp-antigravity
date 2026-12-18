@@ -20,6 +20,8 @@ By [shrimp.software](https://shrimp.software)
   A single-owner Buffered FIFO Outbox preserves concurrent native tools, parallel bridged Pi MCP calls, and mixed native + MCP turns across Pi slice boundaries — zero dropped sibling calls, zero deadlocks.
 - **Strict ToS & 1x Quota Compliance**
   Spawns only the unmodified official `agy` CLI (`agy acp --process-per-session`). Never touches or stores OAuth tokens, never rotates accounts, never passes `--agent` (avoiding ~4x custom-agent quota burn), never sends `systemPrompt.append` or `excludeDefaultComponents`, and never replays conversation history.
+- **Compaction That Works**
+  Antigravity must not serve stateless summary requests, so Pi's compaction summary is written by a separate non-Antigravity model you choose once (`/agy setup`). Nothing is replayed to Antigravity, and without a usable summary model compaction is skipped rather than silently dropping history.
 - **Full Native Session Lifecycle**
   Warm per-session workers, native `session/resume`, native `session/fork` with automatic post-fork `model`/`thought_level`/`mode` re-sync, mid-turn live steering, strict history divergence refusal, 429 retry-spam kill switch, live quota status (`AGY 5h:XX% wk:XX%`), and interactive TUI / fail-closed headless RPC permission handling.
 - **Zero Runtime Dependencies**
@@ -55,9 +57,19 @@ pi -e /path/to/pi-acp-antigravity
 
 ### 3. Pick a Model
 
-Select the **`antigravity-bridge`** provider in Pi (for example `gemini-4-neon`, `gemini-4-carbon`, `claude-opus-5-5`, `claude-sonnet-5-5`, or `gemini-pro-orchestrator-*`).
+Select the **`antigravity`** provider in Pi (shown as *Antigravity (ACP)*). Models appear as `antigravity/<model>`, for example `antigravity/gemini-4-neon`, `antigravity/gemini-4-carbon`, `antigravity/claude-opus-5-5`, `antigravity/claude-sonnet-5-5`, or `antigravity/gemini-pro-orchestrator-*`.
 
 Mirror tools activate automatically while Antigravity is selected and strip cleanly the instant you switch to any other provider.
+
+### 4. Set Up Compaction
+
+Antigravity can't write Pi's compaction summaries (see [Compaction](#compaction)), so pick a different model once:
+
+```text
+/agy setup
+```
+
+`/agy setup` runs the health checks, then lists your other configured models and saves your choice. You can also set it directly with `/agy set compactionModel <provider>/<modelId>`.
 
 ---
 
@@ -69,7 +81,7 @@ Every setting can be inspected, changed, persisted (globally or per-project), an
 | --- | --- |
 | `/agy status` | Active mode, account tier, warm worker sessions, and bridged MCP tool count |
 | `/agy config` | Interactive option picker in TUI (or full config list in headless RPC) |
-| `/agy config list` | List all 19 options with current values, overrides, and restart hints |
+| `/agy config list` | List all 20 options with current values, overrides, and restart hints |
 | `/agy set <key> <value> [--project]` | Set and persist any option globally (`~/.pi/agent/antigravity-bridge.json`) or per-project (`.pi/antigravity-bridge.json`); accepts camelCase or kebab-case keys |
 | `/agy get <key>` | Inspect current value, default, type/range, env var, and description for an option |
 | `/agy reset <key\|all> [--project]` | Reset one option or all options in scope back to defaults |
@@ -121,7 +133,24 @@ Example commands:
 /agy reset debug
 ```
 
-> **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, and `mode`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`, preventing untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, or weakening permission defaults.
+> **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, `mode`, and `compactionModel`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`, preventing untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, weakening permission defaults, or redirecting your conversation to another model provider.
+
+## Compaction
+
+Pi compacts long sessions by asking a model to summarize older turns. Antigravity must not serve that kind of stateless request (it would break its ToS), so while an Antigravity model is active the bridge hands compaction to a model you choose:
+
+- **One-time setup:** `/agy setup`, or `/agy set compactionModel <provider>/<modelId>` (env: `PI_AGY_COMPACTION_MODEL`). The model must already be configured in Pi with working credentials and cannot be an Antigravity model. `/agy doctor` reports its status.
+- **No model chosen yet:** the first compaction in an interactive UI asks you to pick one, saves it, and continues. Without a UI (headless RPC), compaction is cancelled with a clear message and your history is untouched.
+- **If the summary fails:** compaction is cancelled and your context is left unchanged. It never falls back to Antigravity or to a lossy checkpoint.
+- **Session continuity:** after compaction the same Antigravity session continues. Only new user input is sent, and the compacted history is never replayed.
+
+The setting only applies while an Antigravity model is active; with any other model Pi compacts as usual.
+
+## Project Permission Rules
+
+A repository can ship `.pi/permission-mode.json` with `denyRead` and `denyWrite` lists of paths or globs (`*`, `**`, `?`; a plain path matches that file or directory). Before a permission request is auto-approved or shown to you, the bridge rejects it if it touches a denied path: reads and searches are checked against `denyRead`, edits, writes, deletes, and moves against `denyWrite`, and every token of a shell command against both. Rejections show a warning in the UI.
+
+These rules are a best-effort guardrail, not a sandbox: a shell command can still reach a denied path indirectly. They also only apply to actions that reach a permission request. In `mode: auto` Antigravity runs native tools without asking, so the bridge warns once when `auto` is active in a project that defines deny rules. Use `/agy mode default` to have them enforced.
 
 ---
 
@@ -138,7 +167,9 @@ bun run test:live   # Opt-in live smoke test against local `agy` (PI_AGY_LIVE_TE
 
 - **`agy` not found or not authenticated**: Run `/agy doctor` and sign in with `agy login`.
 - **Quota / 429 errors**: Inline 429 retry loops are intercepted immediately, cancelled cleanly via `session/cancel`, and surfaced as a non-retryable `quota_exhausted` diagnostic. Run `/agy usage` to inspect remaining 5h and weekly buckets.
-- **Session diverged after `/tree` rewind**: Because Antigravity owns server-side history and this bridge refuses silent history replay, start a new session or use `/fork` from the latest turn.
+- **Session diverged after `/tree` rewind**: Because Antigravity owns server-side history and this bridge refuses silent history replay, start a new session or use `/fork` from the latest turn. Pi compaction does not trigger this.
+- **Compaction skipped**: No usable non-Antigravity summary model is set. Run `/agy setup`; your history was left unchanged.
+- **"Tool running, no updates ... (still waiting)"**: Silence while a tool or subagent runs is expected and only reported every `watchdogBusyMs`. The turn is cancelled after 2h of total silence, if the worker exits, or after `watchdogIdleMs` of silence when no tool is running.
 - **Deep diagnostics**: Set `PI_AGY_DEBUG=1` to inspect redacted NDJSON logs in `~/.pi/agent/antigravity-bridge/logs/YYYY-MM-DD.ndjson`.
 
 ---
