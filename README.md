@@ -23,7 +23,7 @@ By [shrimp.software](https://shrimp.software)
 - **Compaction That Works**
   Antigravity must not serve stateless summary requests, so Pi's compaction summary is written by a separate non-Antigravity model you choose once (`/agy setup`). Nothing is replayed to Antigravity, and without a usable summary model compaction is skipped rather than silently dropping history.
 - **Full Native Session Lifecycle**
-  Warm per-session workers, native `session/resume`, native `session/fork` with automatic post-fork `model`/`thought_level`/`mode` re-sync, mid-turn live steering, strict history divergence refusal, 429 retry-spam kill switch, live quota status (`AGY 5h:XX% wk:XX%`), and interactive TUI / fail-closed headless RPC permission handling.
+  Warm per-session workers, native `session/resume`, native `session/fork` with automatic post-fork `model`/`thought_level`/`mode` re-sync, mid-turn live steering, strict history divergence refusal, 429 retry-spam kill switch, live quota status (`AGY 5h:XX% wk:XX%`), and interactive TUI permission prompts and fail-closed headless RPC permission handling (`auto` mode approves instead, after project deny rules).
 - **Zero Runtime Dependencies**
   Pure Node.js 22+ built-ins (`dependencies: {}`).
 
@@ -102,7 +102,7 @@ Precedence: **Environment variables (`PI_AGY_*`) > `.pi/antigravity-bridge.json`
 
 | Option Key (`/agy set`) | Env Variable | Default | Description |
 | --- | --- | --- | --- |
-| `mode` | `PI_AGY_MODE` | `"auto"` | ACP execution mode (`default`, `accept-edits`, `auto`, `plan`) |
+| `mode` | `PI_AGY_MODE` | `"auto"` | ACP execution mode (`default`, `accept-edits`, `auto`, `plan`); in `auto` the bridge also approves permission requests Antigravity still raises, after project deny rules |
 | `headlessPermissionPolicy` | `PI_AGY_HEADLESS_PERMISSION` | `"fail-closed"` | Headless RPC permission policy (`fail-closed` or `allow-safe`) |
 | `hybridMcp` | `PI_AGY_HYBRID_MCP` | `true` | Enable Hybrid `1A` loopback MCP bridging for non-coding Pi tools |
 | `mcpExcludeTools` | `PI_AGY_MCP_EXCLUDE` | `[]` | Extra Pi tool names excluded from Hybrid MCP (comma-separated, or `none`) |
@@ -152,6 +152,8 @@ A repository can ship `.pi/permission-mode.json` with `denyRead` and `denyWrite`
 
 These rules are a best-effort guardrail, not a sandbox: a shell command can still reach a denied path indirectly. They also only apply to actions that reach a permission request. In `mode: auto` Antigravity runs native tools without asking, so the bridge warns once when `auto` is active in a project that defines deny rules. Use `/agy mode default` to have them enforced.
 
+In `auto` mode the bridge also approves (once) any permission request Antigravity still raises, such as leaving its sandbox for a command, with or without a UI. The deny rules are checked first, so a matching rule still rejects the request. In the other modes, requests are prompted in the UI, or follow `headlessPermissionPolicy` when there is none.
+
 ---
 
 ## Development & Verification
@@ -168,6 +170,7 @@ bun run test:live   # Opt-in live smoke test against local `agy` (PI_AGY_LIVE_TE
 - **`agy` not found or not authenticated**: Run `/agy doctor` and sign in with `agy login`.
 - **Quota / 429 errors**: Inline 429 retry loops are intercepted immediately, cancelled cleanly via `session/cancel`, and surfaced as a non-retryable `quota_exhausted` diagnostic. Run `/agy usage` to inspect remaining 5h and weekly buckets.
 - **Session diverged after `/tree` rewind**: Because Antigravity owns server-side history and this bridge refuses silent history replay, start a new session or use `/fork` from the latest turn. Pi compaction does not trigger this.
+- **Permission request cancelled** (for example an unsandboxed command): outside `auto` mode, a request with no UI to answer it is cancelled under `headlessPermissionPolicy: fail-closed`, and `allow-safe` only approves read-only requests. Answer the prompt in a UI, or switch to `/agy mode auto`, which approves it after your project's deny rules.
 - **Compaction skipped**: No usable non-Antigravity summary model is set. Run `/agy setup`; your history was left unchanged.
 - **"Tool running, no updates ... (still waiting)"**: Silence while a tool or subagent runs is expected and only reported every `watchdogBusyMs`. The turn is cancelled after 2h of total silence, if the worker exits, or after `watchdogIdleMs` of silence when no tool is running.
 - **Deep diagnostics**: Set `PI_AGY_DEBUG=1` to inspect redacted NDJSON logs in `~/.pi/agent/antigravity-bridge/logs/YYYY-MM-DD.ndjson`.

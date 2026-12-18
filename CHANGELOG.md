@@ -2,6 +2,11 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.6] - 2026-12-18
+
+### Fixed
+- **`mode: auto` now approves permission requests Antigravity still raises.** Even in auto mode agy asks before leaving its sandbox (for example `xcrun devicectl device install app`), and the bridge ignored the mode and cancelled the request when there was no UI. In `auto` the bridge now selects `allow_once` after checking the project deny rules; other modes are unchanged.
+
 ## [0.1.5] - 2026-12-18
 
 ### Added

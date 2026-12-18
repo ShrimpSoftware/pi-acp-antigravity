@@ -9,7 +9,7 @@ import type {
   AcpRequestPermissionResult,
 } from "../acp/protocol.js";
 import { sanitizeOneLine } from "../diagnostics/redact.js";
-import type { HeadlessPermissionPolicy } from "../types.js";
+import type { AgyExecutionMode, HeadlessPermissionPolicy } from "../types.js";
 
 const SAFE_PERMISSION_KINDS = new Set(["read", "search", "fetch", "think"]);
 const READ_PERMISSION_KINDS = new Set(["read", "search"]);
@@ -205,7 +205,8 @@ export function summarizePermissionTarget(params: AcpRequestPermissionParams): s
 
 /**
  * Resolves ACP `session/request_permission` cleanly in both interactive TUI (`ctx.hasUI`)
- * and headless RPC/T3 Code (`!ctx.hasUI`) with strict fail-closed defaults.
+ * and headless RPC/T3 Code (`!ctx.hasUI`) with strict fail-closed defaults. In `auto` mode,
+ * after the project deny rules, it approves with `allow_once` because auto means no prompts.
  */
 export async function resolvePermissionRequest(
   params: AcpRequestPermissionParams,
@@ -213,6 +214,7 @@ export async function resolvePermissionRequest(
   policy: HeadlessPermissionPolicy,
   signal?: AbortSignal,
   cwd?: string,
+  mode?: AgyExecutionMode,
 ): Promise<AcpRequestPermissionResult> {
   if (signal?.aborted) {
     return { outcome: { outcome: "cancelled" } };
@@ -240,6 +242,11 @@ export async function resolvePermissionRequest(
       if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };
       return { outcome: { outcome: "cancelled" } };
     }
+  }
+
+  if (mode === "auto") {
+    const allow = pickOption(options, ["allow_once", "allow_always"]);
+    if (allow) return { outcome: { outcome: "selected", optionId: allow.optionId } };
   }
 
   // Headless RPC / non-interactive path

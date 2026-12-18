@@ -149,6 +149,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
         ctx,
         manager.config.headlessPermissionPolicy,
         signal,
+        ctx.cwd,
+        manager.mode,
       );
       pending.resolve(response);
       const selected = response.outcome.outcome === "selected" ? response.outcome : undefined;

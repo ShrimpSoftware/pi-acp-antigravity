@@ -447,4 +447,47 @@ describe("Permissions & elicitation (headless RPC fail-closed + TUI interactive)
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("auto mode approves requests Antigravity still raises, but only after project deny rules", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "agy-perm-auto-"));
+    try {
+      mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
+      writeFileSync(
+        path.join(tmpDir, ".pi", "permission-mode.json"),
+        JSON.stringify({ denyWrite: ["dist/**"] }),
+      );
+      const headlessCtx = { hasUI: false, cwd: tmpDir } as unknown as ExtensionContext;
+      const install = {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc-a1",
+          kind: "execute",
+          title: "Run unsandboxed: xcrun devicectl device install app",
+          rawInput: { CommandLine: "xcrun devicectl device install app build/App.app" },
+        },
+        options: samplePermission.options,
+      };
+
+      const auto = await resolvePermissionRequest(install, headlessCtx, "fail-closed", undefined, undefined, "auto");
+      expect(auto.outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+
+      const defaultMode = await resolvePermissionRequest(install, headlessCtx, "fail-closed", undefined, undefined, "default");
+      expect(defaultMode.outcome).toEqual({ outcome: "cancelled" });
+
+      const deniedWrite = await resolvePermissionRequest(
+        {
+          ...install,
+          toolCall: { toolCallId: "tc-a2", kind: "edit", title: "Edit dist", rawInput: { TargetFile: "dist/index.js" } },
+        },
+        headlessCtx,
+        "fail-closed",
+        undefined,
+        undefined,
+        "auto",
+      );
+      expect(deniedWrite.outcome).toEqual({ outcome: "selected", optionId: "reject_once" });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
