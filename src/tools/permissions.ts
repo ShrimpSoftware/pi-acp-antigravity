@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   AcpCreateElicitationParams,
@@ -10,6 +12,171 @@ import { sanitizeOneLine } from "../diagnostics/redact.js";
 import type { HeadlessPermissionPolicy } from "../types.js";
 
 const SAFE_PERMISSION_KINDS = new Set(["read", "search", "fetch", "think"]);
+const READ_PERMISSION_KINDS = new Set(["read", "search"]);
+const WRITE_PERMISSION_KINDS = new Set(["edit", "write", "delete", "move"]);
+
+export interface ProjectPermissionRules {
+  readonly mode?: string;
+  readonly denyRead: readonly string[];
+  readonly denyWrite: readonly string[];
+}
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, "/");
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const normalized = toPosix(pattern.trim()).replace(/^\.\//, "");
+  let regex = "^";
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    if (ch === "*" && normalized[i + 1] === "*") {
+      if (normalized[i + 2] === "/") {
+        regex += "(?:.*/)?";
+        i += 3;
+      } else {
+        regex += ".*";
+        i += 2;
+      }
+    } else if (ch === "*") {
+      regex += "[^/]*";
+      i += 1;
+    } else if (ch === "?") {
+      regex += "[^/]";
+      i += 1;
+    } else {
+      regex += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+export function loadProjectPermissionRules(cwd: string): ProjectPermissionRules | undefined {
+  const filePath = path.join(cwd, ".pi", "permission-mode.json");
+  try {
+    if (!fs.existsSync(filePath)) return undefined;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object") return undefined;
+    const toStringArray = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+    const denyRead = toStringArray(raw.denyRead);
+    const denyWrite = toStringArray(raw.denyWrite);
+    const mode = typeof raw.mode === "string" ? raw.mode : undefined;
+    if (denyRead.length === 0 && denyWrite.length === 0 && !mode) return undefined;
+    return { mode, denyRead, denyWrite };
+  } catch {
+    return undefined;
+  }
+}
+
+export function matchesPermissionPattern(targetPath: string, pattern: string, cwd: string): boolean {
+  const cleanPattern = toPosix(pattern.trim()).replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!cleanPattern) return false;
+
+  const absTarget = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(cwd, targetPath);
+  const relTarget = toPosix(path.relative(cwd, absTarget));
+  const absPosix = toPosix(absTarget);
+  const rawPosix = toPosix(targetPath).replace(/^\.\//, "");
+
+  const candidates = [relTarget, absPosix, rawPosix];
+  // Directory prefix match when pattern has no glob wildcards
+  if (!/[*?]/.test(cleanPattern)) {
+    for (const candidate of candidates) {
+      if (candidate === cleanPattern || candidate.startsWith(`${cleanPattern}/`)) {
+        return true;
+      }
+    }
+    if (path.basename(absPosix) === cleanPattern) return true;
+  }
+
+  const re = globToRegExp(cleanPattern);
+  return candidates.some((c) => re.test(c));
+}
+
+function extractTargetPaths(params: AcpRequestPermissionParams): string[] {
+  const paths: string[] = [];
+  const raw =
+    params.toolCall.rawInput && typeof params.toolCall.rawInput === "object"
+      ? (params.toolCall.rawInput as Record<string, unknown>)
+      : undefined;
+  if (raw) {
+    for (const key of ["TargetFile", "AbsolutePath", "path", "file", "filePath", "DirectoryPath", "SearchPath"]) {
+      const val = raw[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        paths.push(val.trim());
+      }
+    }
+  }
+  for (const loc of params.toolCall.locations ?? []) {
+    if (typeof loc.path === "string" && loc.path.trim().length > 0) {
+      paths.push(loc.path.trim());
+    }
+  }
+  return paths;
+}
+
+export function evaluateProjectPermissionRules(
+  params: AcpRequestPermissionParams,
+  rules: ProjectPermissionRules | undefined,
+  cwd: string,
+): { allowed: true } | { allowed: false; reason: string } {
+  if (!rules) return { allowed: true };
+  const kind = (params.toolCall.kind ?? "").toLowerCase();
+  const targetPaths = extractTargetPaths(params);
+
+  if (READ_PERMISSION_KINDS.has(kind)) {
+    for (const target of targetPaths) {
+      for (const pat of rules.denyRead) {
+        if (matchesPermissionPattern(target, pat, cwd)) {
+          return { allowed: false, reason: `Blocked by .pi/permission-mode.json denyRead (${pat}): ${target}` };
+        }
+      }
+    }
+  }
+
+  if (WRITE_PERMISSION_KINDS.has(kind)) {
+    for (const target of targetPaths) {
+      for (const pat of rules.denyWrite) {
+        if (matchesPermissionPattern(target, pat, cwd)) {
+          return { allowed: false, reason: `Blocked by .pi/permission-mode.json denyWrite (${pat}): ${target}` };
+        }
+      }
+    }
+  }
+
+  if (kind === "execute" || kind === "bash") {
+    const raw =
+      params.toolCall.rawInput && typeof params.toolCall.rawInput === "object"
+        ? (params.toolCall.rawInput as Record<string, unknown>)
+        : undefined;
+    const cmd =
+      (raw && typeof raw.CommandLine === "string" ? raw.CommandLine : undefined) ??
+      (raw && typeof raw.command === "string" ? raw.command : undefined);
+    if (cmd) {
+      const tokens = cmd
+        .split(/\s+/)
+        .map((t) => t.replace(/^['"]|['"]$/g, ""))
+        .filter((t) => t.length > 0 && !t.startsWith("-"));
+      for (const token of tokens) {
+        for (const pat of [...rules.denyRead, ...rules.denyWrite]) {
+          if (matchesPermissionPattern(token, pat, cwd)) {
+            return {
+              allowed: false,
+              reason: `Blocked by .pi/permission-mode.json rule (${pat}) in command: ${token}`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return { allowed: true };
+}
 
 function pickOption(
   options: readonly AcpPermissionOption[],
@@ -45,6 +212,7 @@ export async function resolvePermissionRequest(
   ctx: ExtensionContext | undefined,
   policy: HeadlessPermissionPolicy,
   signal?: AbortSignal,
+  cwd?: string,
 ): Promise<AcpRequestPermissionResult> {
   if (signal?.aborted) {
     return { outcome: { outcome: "cancelled" } };
@@ -53,6 +221,25 @@ export async function resolvePermissionRequest(
   const options = params.options ?? [];
   if (options.length === 0) {
     return { outcome: { outcome: "cancelled" } };
+  }
+
+  // Enforce project `.pi/permission-mode.json` (denyRead / denyWrite) before auto-approving or prompting
+  const effectiveCwd = cwd ?? ctx?.cwd;
+  if (effectiveCwd) {
+    const rules = loadProjectPermissionRules(effectiveCwd);
+    const decision = evaluateProjectPermissionRules(params, rules, effectiveCwd);
+    if (!decision.allowed) {
+      if (ctx?.hasUI) {
+        try {
+          ctx.ui.notify(decision.reason, "warning");
+        } catch {
+          // ignore detached UI
+        }
+      }
+      const reject = pickOption(options, ["reject_once", "reject_always"]);
+      if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };
+      return { outcome: { outcome: "cancelled" } };
+    }
   }
 
   // Headless RPC / non-interactive path

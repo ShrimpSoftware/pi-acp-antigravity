@@ -825,6 +825,17 @@ export class TurnCoordinator {
           false,
         );
       },
+      ({ silentMs }) => {
+        const mins = Math.round(silentMs / 60_000);
+        this.options.logger?.warn(
+          "acp.busy_stall",
+          `Antigravity tool/subagent silent for ${mins}m; still waiting.`,
+          { silentMs },
+        );
+        this.options.tasksWidget?.setWorkingMessage(
+          `Antigravity tool running, no updates for ${mins}m (still waiting)...`,
+        );
+      },
     );
     this.watchdog.arm();
   }

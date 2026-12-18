@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   ALL_MIRROR_TOOL_NAMES,
@@ -346,5 +349,102 @@ describe("Permissions & elicitation (headless RPC fail-closed + TUI interactive)
       { hasUI: false } as unknown as ExtensionContext,
     );
     expect(headlessElicit).toEqual({ action: "cancel" });
+  });
+
+  test("enforces .pi/permission-mode.json denyRead and denyWrite before auto-approving or prompting", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "agy-perm-"));
+    try {
+      mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
+      writeFileSync(
+        path.join(tmpDir, ".pi", "permission-mode.json"),
+        JSON.stringify({
+          mode: "safe-build",
+          denyRead: ["secrets", ".env"],
+          denyWrite: ["dist/**"],
+        }),
+      );
+
+      let selectCalled = false;
+      const tuiCtx = {
+        hasUI: true,
+        cwd: tmpDir,
+        ui: {
+          notify: () => undefined,
+          select: async (_title: string, items: string[]) => {
+            selectCalled = true;
+            return items[0];
+          },
+        },
+      } as unknown as ExtensionContext;
+
+      const deniedRead = await resolvePermissionRequest(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-r1",
+            kind: "read",
+            title: "Read secret",
+            rawInput: { TargetFile: path.join(tmpDir, "secrets", "api.key") },
+          },
+          options: samplePermission.options,
+        },
+        tuiCtx,
+        "allow-safe",
+      );
+      expect(deniedRead.outcome).toEqual({ outcome: "selected", optionId: "reject_once" });
+      expect(selectCalled).toBe(false);
+
+      const deniedWrite = await resolvePermissionRequest(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-w1",
+            kind: "edit",
+            title: "Edit dist",
+            rawInput: { TargetFile: "dist/index.js" },
+          },
+          options: samplePermission.options,
+        },
+        tuiCtx,
+        "fail-closed",
+      );
+      expect(deniedWrite.outcome).toEqual({ outcome: "selected", optionId: "reject_once" });
+      expect(selectCalled).toBe(false);
+
+      const deniedCat = await resolvePermissionRequest(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-e1",
+            kind: "execute",
+            title: "cat .env",
+            rawInput: { CommandLine: "cat .env" },
+          },
+          options: samplePermission.options,
+        },
+        tuiCtx,
+        "fail-closed",
+      );
+      expect(deniedCat.outcome).toEqual({ outcome: "selected", optionId: "reject_once" });
+      expect(selectCalled).toBe(false);
+
+      const allowedRead = await resolvePermissionRequest(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-r2",
+            kind: "read",
+            title: "Read README",
+            rawInput: { TargetFile: "README.md" },
+          },
+          options: samplePermission.options,
+        },
+        { hasUI: false, cwd: tmpDir } as unknown as ExtensionContext,
+        "allow-safe",
+      );
+      expect(allowedRead.outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

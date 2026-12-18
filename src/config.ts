@@ -84,6 +84,14 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     globalOnly: true,
   },
   {
+    key: "compactionModel",
+    type: "string",
+    env: "PI_AGY_COMPACTION_MODEL",
+    description:
+      "Non-Antigravity model for compaction summaries as provider/modelId (Antigravity cannot serve them; run /agy setup)",
+    globalOnly: true,
+  },
+  {
     key: "disableTelemetry",
     type: "boolean",
     env: "PI_AGY_DISABLE_TELEMETRY",
@@ -136,7 +144,8 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_WATCHDOG_BUSY_MS",
     min: 10_000,
     max: 2 * 60 * 60 * 1000,
-    description: "Extended stall watchdog timeout while tools/MCP/permissions are active (ms)",
+    description:
+      "Silence window while tools/subagents/MCP/permissions are active before reporting 'still waiting' (turn is cancelled after 2h of total silence) (ms)",
     requiresRestart: true,
   },
   {
@@ -230,6 +239,7 @@ export function defaultConfig(homeDir = os.homedir()): BridgeConfig {
     maxMirrorOutputBytes: 20 * 1024,
     additionalDirs: [],
     disableTelemetry: false,
+    compactionModel: "",
   };
 }
 
@@ -536,6 +546,9 @@ function applyLayer(
   if (allowGlobalOnly) {
     const additionalDirs = parseStringList(layer.additionalDirs);
     if (additionalDirs !== undefined) next.additionalDirs = additionalDirs;
+    if (typeof layer.compactionModel === "string" && layer.compactionModel.trim()) {
+      next.compactionModel = layer.compactionModel.trim();
+    }
   }
 
   const disableTelemetry = parseBool(layer.disableTelemetry);
@@ -600,6 +613,7 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
       maxMirrorOutputBytes: env.PI_AGY_MAX_MIRROR_BYTES,
       additionalDirs: env.PI_AGY_ADD_DIRS,
       disableTelemetry: env.PI_AGY_DISABLE_TELEMETRY,
+      compactionModel: env.PI_AGY_COMPACTION_MODEL,
     },
     { allowGlobalOnly: true },
   );

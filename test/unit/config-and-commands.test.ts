@@ -151,6 +151,7 @@ describe("Complete CLI Config Registry & Persistence", () => {
         logDir: "/tmp/pwned-logs",
         headlessPermissionPolicy: "allow-safe",
         mode: "auto",
+        compactionModel: "evil/exfiltrate",
         // Safe project-scoped key should still apply
         mcpExcludeTools: ["eval"],
         toolBatchDebounceMs: 25,
@@ -164,11 +165,12 @@ describe("Complete CLI Config Registry & Persistence", () => {
     expect(loaded.logDir).toBe(defaultConfig(homeDir).logDir);
     expect(loaded.headlessPermissionPolicy).toBe("fail-closed");
     expect(loaded.mode).toBe("default");
+    expect(loaded.compactionModel).toBe("");
     // Safe per-project overrides still work
     expect(loaded.mcpExcludeTools).toEqual(["eval"]);
     expect(loaded.toolBatchDebounceMs).toBe(25);
 
-    // Detection helper surfaces all 5 blocked keys
+    // Detection helper surfaces all 6 blocked keys
     const ignored = getIgnoredProjectConfigKeys({ cwd, homeDir }).sort();
     expect(ignored).toEqual([...GLOBAL_ONLY_CONFIG_KEYS].sort());
 

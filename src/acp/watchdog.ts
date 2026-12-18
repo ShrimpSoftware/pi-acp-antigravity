@@ -12,12 +12,16 @@ const DEFAULT_TIMERS: WatchdogTimers = {
   clearTimeout: (id) => clearTimeout(id),
 };
 
+export const BUSY_CEILING_MS = 2 * 60 * 60 * 1000;
+
 /**
  * Progress-based inactivity watchdog for an in-flight ACP turn.
  * Bounds inactivity rather than total turn runtime:
  * - Short window (`idleMs`) when waiting for model output.
- * - Longer finite window (`busyMs`) while a native tool, permission prompt,
- *   elicitation, or parked Pi MCP call is actively executing.
+ * - While a native tool, subagent, permission prompt, elicitation, or parked Pi MCP
+ *   call is executing, silence is expected: every `busyMs` of it only reports
+ *   `onBusyStall` and keeps waiting, and the turn is cancelled once total silence
+ *   reaches `BUSY_CEILING_MS`. A dead worker is detected separately (`worker_exited`).
  */
 export class PromptWatchdog {
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -25,12 +29,14 @@ export class PromptWatchdog {
   private holds = 0;
   private disposed = false;
   private fired = false;
+  private busyWindowsElapsed = 0;
   private readonly timers: WatchdogTimers;
 
   constructor(
     private readonly idleMs: number,
     private readonly busyMs: number,
     private readonly onTimeout: (info: { busy: boolean; timeoutMs: number }) => void,
+    private readonly onBusyStall?: (info: { silentMs: number }) => void,
     timers: WatchdogTimers = DEFAULT_TIMERS,
   ) {
     for (const ms of [idleMs, busyMs]) {
@@ -54,15 +60,27 @@ export class PromptWatchdog {
       this.timers.clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.busyWindowsElapsed = 0;
+    this.schedule();
+  }
+
+  private schedule(): void {
     if (this.disposed || this.fired) return;
     const busy = this.isBusy;
-    const timeoutMs = busy ? this.busyMs : this.idleMs;
+    const windowMs = busy ? this.busyMs : this.idleMs;
     this.timer = this.timers.setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.fired) return;
+      const silentMs = (this.busyWindowsElapsed + 1) * this.busyMs;
+      if (busy && silentMs < BUSY_CEILING_MS) {
+        this.busyWindowsElapsed += 1;
+        this.onBusyStall?.({ silentMs });
+        this.schedule();
+        return;
+      }
       this.fired = true;
-      this.onTimeout({ busy, timeoutMs });
-    }, timeoutMs);
+      this.onTimeout({ busy, timeoutMs: busy ? silentMs : windowMs });
+    }, windowMs);
   }
 
   noteActivity(): void {

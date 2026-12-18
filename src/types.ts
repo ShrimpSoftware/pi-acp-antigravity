@@ -92,6 +92,11 @@ export interface BridgeConfig {
   additionalDirs: readonly string[];
   /** Disable Antigravity CLI telemetry (`--disable-telemetry`). */
   disableTelemetry: boolean;
+  /**
+   * Non-Antigravity model (`provider/modelId`) that writes compaction summaries.
+   * Antigravity cannot serve stateless summary requests, so empty means "not set up yet".
+   */
+  compactionModel: string;
 }
 
 export interface SessionAnchor {

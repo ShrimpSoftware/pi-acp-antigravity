@@ -12,14 +12,19 @@ import type {
 import { findExecutableInPath } from "./acp/binary.js";
 import { terminateAllAgyProcesses } from "./acp/process.js";
 import { formatCompactQuotaStatus } from "./catalog/quota.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, saveConfigOption } from "./config.js";
 import { getAgyCommandCompletions, handleAgyCommand } from "./diagnostics/doctor.js";
 import { BridgeLogger } from "./diagnostics/logger.js";
 import { findLatestAnchorFromEntries } from "./session/anchor.js";
+import { checkCompactionModel, handleBeforeCompact } from "./session/compaction.js";
 import { BridgeSessionManager } from "./session/manager.js";
 import type { MirrorToolDetails } from "./tools/mirror-registry.js";
 import { registerMirrorTools, syncMirrorToolActivation } from "./tools/mirror-tools.js";
-import { resolveElicitationRequest, resolvePermissionRequest } from "./tools/permissions.js";
+import {
+  loadProjectPermissionRules,
+  resolveElicitationRequest,
+  resolvePermissionRequest,
+} from "./tools/permissions.js";
 import { TasksWidgetController } from "./tools/tasks-widget.js";
 import {
   ANCHOR_ENTRY_TYPE,
@@ -34,6 +39,8 @@ function isAntigravityModel(model: { provider?: string } | undefined): boolean {
 
 export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
   let latestCtx: ExtensionContext | undefined;
+  let warnedAutoPermissionBypass = false;
+  let warnedCompactionSetup = false;
   let config = loadConfig();
   const logger = new BridgeLogger({ logDir: config.logDir, debug: config.debug });
   const tasksWidget = new TasksWidgetController();
@@ -204,7 +211,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
   // 3. Register `/agy` slash command (status, config, set, get, reset, mode, restart, usage, doctor, login)
   pi.registerCommand("agy", {
-    description: "Manage Antigravity ACP bridge (status, config, set, get, reset, mode, restart, usage, doctor, login)",
+    description: "Manage Antigravity ACP bridge (status, config, set, get, reset, mode, restart, usage, doctor, setup, login)",
     getArgumentCompletions: getAgyCommandCompletions,
     handler: async (args, ctx) => {
       latestCtx = ctx;
@@ -221,6 +228,33 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     if (!active) {
       tasksWidget.setStatus(undefined);
       return;
+    }
+    if (!warnedAutoPermissionBypass && manager.mode === "auto" && ctx.cwd) {
+      const projectRules = loadProjectPermissionRules(ctx.cwd);
+      if (projectRules && (projectRules.denyRead.length > 0 || projectRules.denyWrite.length > 0)) {
+        warnedAutoPermissionBypass = true;
+        const msg =
+          "Antigravity is in mode='auto', which executes native tools (read_file/write_file/run_command) before Pi permission hooks run. Use '/agy mode default' to enforce .pi/permission-mode.json rules.";
+        logger.warn("permission.auto_bypass_warning", msg);
+        if (ctx.hasUI) {
+          try {
+            ctx.ui.notify(msg, "warning");
+          } catch {
+            // ignore detached UI
+          }
+        }
+      }
+    }
+    if (!warnedCompactionSetup && ctx.hasUI && !checkCompactionModel(ctx, manager.config.compactionModel).ok) {
+      warnedCompactionSetup = true;
+      try {
+        ctx.ui.notify(
+          "Antigravity can't write compaction summaries. Run /agy setup to pick another model for them.",
+          "info",
+        );
+      } catch {
+        // ignore detached UI
+      }
     }
     const modelId = ctx.model?.id;
     const cached = manager.quota.peek();
@@ -275,6 +309,19 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
         );
       }
     }
+  });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    latestCtx = ctx;
+    return handleBeforeCompact(event, ctx, {
+      getConfig: () => manager.config,
+      saveCompactionModel: (ref) => {
+        const saved = saveConfigOption({ key: "compactionModel", value: ref, scope: "global", cwd: ctx.cwd });
+        config = saved.config;
+        manager.updateConfig(saved.config);
+      },
+      logger,
+    });
   });
 
   pi.on("session_before_switch", async (_event, ctx) => {

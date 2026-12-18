@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Message, Tool } from "@earendil-works/pi-ai";
 import { BoundedNdjsonReader, encodeNdjsonFrame } from "../../src/acp/bounded-stream.js";
 import { buildAgyAcpArgs } from "../../src/acp/process.js";
-import { PromptWatchdog } from "../../src/acp/watchdog.js";
+import { BUSY_CEILING_MS, PromptWatchdog } from "../../src/acp/watchdog.js";
 import { buildPiModelsFromAcpSession, resolveAcpThoughtLevel } from "../../src/catalog/models.js";
 import {
   formatCompactQuotaStatus,
@@ -97,6 +97,7 @@ describe("PromptWatchdog (deterministic fake timers)", () => {
       1_000,
       10_000,
       (info) => timeouts.push(info),
+      undefined,
       {
         setTimeout: (cb, ms) => {
           scheduledCb = cb;
@@ -133,6 +134,43 @@ describe("PromptWatchdog (deterministic fake timers)", () => {
     // Triggering timer fires callback with exact state
     scheduledCb!();
     expect(timeouts).toEqual([{ busy: false, timeoutMs: 1_000 }]);
+    wd.dispose();
+  });
+
+  test("busy silence only reports stalls until the 2h ceiling, and activity restarts the count", () => {
+    let scheduledCb: (() => void) | undefined;
+    const timeouts: Array<{ busy: boolean; timeoutMs: number }> = [];
+    const stalls: number[] = [];
+
+    const wd = new PromptWatchdog(
+      1_000,
+      10_000,
+      (info) => timeouts.push(info),
+      ({ silentMs }) => stalls.push(silentMs),
+      {
+        setTimeout: (cb) => {
+          scheduledCb = cb;
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: () => {
+          scheduledCb = undefined;
+        },
+      },
+    );
+
+    wd.noteToolState("tc-1", "in_progress");
+    scheduledCb!();
+    scheduledCb!();
+    expect(stalls).toEqual([10_000, 20_000]);
+    expect(timeouts).toEqual([]);
+
+    wd.noteActivity();
+    scheduledCb!();
+    expect(stalls.at(-1)).toBe(10_000);
+
+    while (timeouts.length === 0) scheduledCb!();
+    expect(timeouts).toEqual([{ busy: true, timeoutMs: BUSY_CEILING_MS }]);
+    expect(stalls.at(-1)).toBe(BUSY_CEILING_MS - 10_000);
     wd.dispose();
   });
 });
@@ -438,6 +476,53 @@ describe("Anchor responseId & history divergence detection", () => {
       lastResponseId: asst1.responseId,
     };
     expect(checkHistoryDivergence([user1, asst1, user2], forkedAnchor)).toEqual({ status: "ok" });
+  });
+
+  test("accepts a shorter prefix after Pi compaction only while the anchored response is intact", () => {
+    const usage = {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const assistant = (slice: number, timestamp: number) => ({
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: `reply ${slice}` }],
+      api: "antigravity-bridge",
+      provider: PROVIDER_ID,
+      model: "gemini-4-neon",
+      usage,
+      stopReason: "stop" as const,
+      responseId: formatResponseId("sess-1", 1, slice),
+      timestamp,
+    });
+    const user1: Message = { role: "user", content: "first", timestamp: 1 };
+    const asst1 = assistant(1, 2);
+    const user2: Message = { role: "user", content: "second", timestamp: 3 };
+    const asst2 = assistant(2, 4);
+    const user3: Message = { role: "user", content: "third", timestamp: 5 };
+    const anchor: SessionAnchor = {
+      version: 2,
+      acpSessionId: "sess-1",
+      cwd: "/tmp",
+      modelId: "gemini-4-neon",
+      mode: "default",
+      turnCount: 2,
+      lastResponseId: asst2.responseId,
+      lastMessageFingerprint: fingerprintMessages([user1, asst1, user2, asst2]),
+      mcpFingerprint: "abc",
+      updatedAt: 4,
+    };
+    const summary: Message = { role: "user", content: "Summary of earlier turns", timestamp: 3 };
+
+    expect(checkHistoryDivergence([summary, asst2, user3], anchor)).toEqual({ status: "ok" });
+
+    const editedUser2: Message = { role: "user", content: "rewritten", timestamp: 3 };
+    expect(checkHistoryDivergence([user1, asst1, editedUser2, asst2, user3], anchor).status).toBe("diverged");
+
+    expect(checkHistoryDivergence([summary, asst1, user3], anchor).status).toBe("diverged");
   });
 
   test("ignores ephemeral omo-senpi context wrappers, transient loop-guard reminders, and pruned toolResults", () => {

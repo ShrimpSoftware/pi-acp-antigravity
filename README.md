@@ -76,7 +76,8 @@ Every setting can be inspected, changed, persisted (globally or per-project), an
 | `/agy mode <mode> [--project]` | Live-switch and persist execution mode (`default`, `accept-edits`, `auto`, `plan`) |
 | `/agy restart` | Restart warm ACP workers immediately to apply spawn-time options |
 | `/agy usage` | Formatted 5-hour and weekly Antigravity quota bars (0 turns consumed) |
-| `/agy doctor` | Live health check for `agy` binary, ACP handshake/capabilities, loopback MCP auth, quota, and logs |
+| `/agy doctor` | Live health check for `agy` binary, ACP handshake/capabilities, loopback MCP auth, quota, compaction model, and logs |
+| `/agy setup` | Runs the doctor checks, then walks you through picking the non-Antigravity model that writes compaction summaries |
 | `/agy login` | Launch official `agy login` authentication |
 
 ---
@@ -102,7 +103,8 @@ Precedence: **Environment variables (`PI_AGY_*`) > `.pi/antigravity-bridge.json`
 | `toolBatchDebounceMs` | `PI_AGY_BATCH_DEBOUNCE_MS` | `12` | Parallel tool-call coalescing debounce window (ms, `0..500`) |
 | `toolBatchMaxMs` | `PI_AGY_BATCH_MAX_MS` | `40` | Maximum parallel tool-call coalescing ceiling (ms, `0..2000`) |
 | `watchdogIdleMs` | `PI_AGY_WATCHDOG_IDLE_MS` | `90000` | Stall watchdog timeout while waiting for model output (ms) |
-| `watchdogBusyMs` | `PI_AGY_WATCHDOG_BUSY_MS` | `600000` | Extended watchdog timeout while tools, permissions, or MCP calls run (ms) |
+| `watchdogBusyMs` | `PI_AGY_WATCHDOG_BUSY_MS` | `600000` | Silence window while tools, subagents, permissions, or MCP calls run before reporting "still waiting"; the turn is cancelled after 2h of total silence (ms) |
+| `compactionModel` | `PI_AGY_COMPACTION_MODEL` | _(unset)_ | `provider/modelId` of a non-Antigravity model that writes compaction summaries (global-only; Antigravity refuses stateless summary requests). Set it with `/agy setup` |
 | `mcpPreDetachMs` | `PI_AGY_MCP_PRE_DETACH_MS` | `165000` | Pre-detach guard ahead of Antigravity's 180s hard MCP deadline (ms) |
 | `mcpProgressIntervalMs` | `PI_AGY_MCP_PROGRESS_MS` | `15000` | SSE `notifications/progress` keepalive interval for parked MCP calls (ms) |
 | `idleReleaseMs` | `PI_AGY_IDLE_RELEASE_MS` | `1800000` | Idle worker release window (ms, skipped while background subagents run) |

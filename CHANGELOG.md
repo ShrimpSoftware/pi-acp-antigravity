@@ -2,6 +2,16 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.5] - 2026-12-18
+
+### Added
+- **Project permission rules are checked (best-effort).** `.pi/permission-mode.json` `denyRead` / `denyWrite` patterns are checked before a permission request is auto-approved or prompted. Shell commands can still reach denied paths indirectly, so this is a guardrail, not a sandbox. Because `mode='auto'` runs native tools before Pi permission hooks, the bridge warns once when that mode is active in a project that defines deny rules.
+- **Compaction works with Antigravity.** Antigravity refuses stateless summary requests (ToS), so compaction used to fail and fall back to a lossy checkpoint. A `session_before_compact` hook now writes the summary with a separate non-Antigravity model (`compactionModel`, global-only) via Pi's own `compact()`. With none configured it asks you to pick one (or cancels cleanly when headless) instead of dropping history. `/agy setup` runs the doctor checks and the picker; `/agy doctor` reports the compaction model.
+
+### Fixed
+- **False `session_diverged` after compaction.** A shorter prefix with the anchored response intact is now accepted as compaction; edits, rewinds, and a missing anchored response are still refused.
+- **Healthy long-running tools and subagents are no longer cancelled after 10 minutes of silence.** `watchdogBusyMs` now only reports "still waiting"; the turn is cancelled after 2h of total silence or when the worker exits.
+
 ## [0.1.4] - 2026-12-17
 
 ### Fixed

@@ -191,6 +191,10 @@ export function findLatestAcpSessionIdFromMessages(messages: readonly Message[])
   return undefined;
 }
 
+function fingerprintMessageCount(fingerprint: string): number {
+  return Number(fingerprint.split(":", 1)[0]);
+}
+
 export type DivergenceCheck =
   | { status: "ok" }
   | { status: "diverged"; reason: string };
@@ -277,6 +281,16 @@ export function checkHistoryDivergence(
     committedAnchor.lastMessageFingerprint &&
     prefixFingerprint !== committedAnchor.lastMessageFingerprint
   ) {
+    // Pi compaction replaces older history with a summary but keeps the anchored
+    // response (matched above by its exact responseId), so the prefix gets shorter.
+    // The ACP session owns its own context and nothing is replayed to it, so a
+    // shorter prefix with the anchor intact is compaction, not a rewind or edit.
+    if (
+      committedAnchor.lastResponseId &&
+      fingerprintMessageCount(prefixFingerprint) < fingerprintMessageCount(committedAnchor.lastMessageFingerprint)
+    ) {
+      return { status: "ok" };
+    }
     return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
   }
 

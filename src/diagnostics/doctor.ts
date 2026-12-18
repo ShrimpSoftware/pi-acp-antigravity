@@ -17,6 +17,7 @@ import {
   type ConfigScope,
 } from "../config.js";
 import { HybridMcpServer } from "../mcp/server.js";
+import { checkCompactionModel, pickCompactionModel } from "../session/compaction.js";
 import type { BridgeSessionManager } from "../session/manager.js";
 import type { TasksWidgetController } from "../tools/tasks-widget.js";
 import type { AgyExecutionMode, BridgeConfig } from "../types.js";
@@ -32,7 +33,8 @@ const SUBCOMMANDS: readonly { value: string; description: string }[] = [
   { value: "mode", description: "Switch execution mode live (default, accept-edits, auto, plan)" },
   { value: "restart", description: "Restart warm ACP workers to apply spawn-time options" },
   { value: "usage", description: "Show 5-hour and weekly Antigravity quota bars" },
-  { value: "doctor", description: "Run binary, ACP, loopback MCP, and quota health checks" },
+  { value: "doctor", description: "Run binary, ACP, loopback MCP, quota, and compaction health checks" },
+  { value: "setup", description: "Check everything and guide first-time setup (compaction model)" },
   { value: "login", description: "Launch official `agy login` authentication" },
 ];
 
@@ -212,6 +214,13 @@ function extractScopeAndArgs(tokens: readonly string[]): { scope: ConfigScope; a
     }
   }
   return { scope, args };
+}
+
+function compactionDoctorLine(ctx: ExtensionCommandContext, manager: BridgeSessionManager): string {
+  const check = checkCompactionModel(ctx, manager.config.compactionModel);
+  return check.ok
+    ? `[OK] Compaction model: ${manager.config.compactionModel}`
+    : `[WARN] Compaction model: ${check.reason} Run /agy setup.`;
 }
 
 export async function runDoctorReport(
@@ -430,7 +439,26 @@ export async function handleAgyCommand(
     case "doctor": {
       notify("Running Antigravity bridge doctor...", "info");
       const report = await runDoctorReport(manager, tasksWidget, ctx.cwd);
-      notify(report, "info");
+      notify(`${report}\n${compactionDoctorLine(ctx, manager)}`, "info");
+      return;
+    }
+
+    case "setup": {
+      notify("Checking Antigravity bridge setup...", "info");
+      const report = await runDoctorReport(manager, tasksWidget, ctx.cwd);
+      const compaction = checkCompactionModel(ctx, manager.config.compactionModel);
+      notify(`${report}\n${compactionDoctorLine(ctx, manager)}`, compaction.ok ? "info" : "warning");
+      if (compaction.ok) return;
+      if (!ctx.hasUI) {
+        notify("Set one with `/agy set compactionModel <provider/modelId>`.", "warning");
+        return;
+      }
+      const picked = await pickCompactionModel(ctx);
+      if (picked) {
+        await applySetOption("compactionModel", picked, "global", ctx, manager, notify, configOptions);
+      } else {
+        notify("No compaction model chosen; compaction is skipped until you run /agy setup.", "warning");
+      }
       return;
     }
 
@@ -649,7 +677,7 @@ export async function handleAgyCommand(
 
     default: {
       notify(
-        "Usage: /agy [status | config | set <key> <value> [--project] | get <key> | reset <key|all> | mode <mode> | restart | usage | doctor | login]",
+        "Usage: /agy [status | config | set <key> <value> [--project] | get <key> | reset <key|all> | mode <mode> | restart | usage | doctor | setup | login]",
         "info",
       );
     }

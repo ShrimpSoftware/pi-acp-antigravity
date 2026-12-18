@@ -1,0 +1,119 @@
+import { describe, expect, test } from "bun:test";
+import type { ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import type { BridgeLogger } from "../../src/diagnostics/logger.js";
+import {
+  checkCompactionModel,
+  handleBeforeCompact,
+  listCompactionCandidates,
+  parseModelRef,
+} from "../../src/session/compaction.js";
+import { defaultConfig } from "../../src/config.js";
+import { PROVIDER_ID } from "../../src/types.js";
+
+const openaiModel = { provider: "openai", id: "gpt-x" };
+
+function fakeRegistry(options: { authed?: boolean; apiKeyError?: string } = {}) {
+  const models = [openaiModel, { provider: PROVIDER_ID, id: "gemini-4-neon" }];
+  return {
+    find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
+    hasConfiguredAuth: () => options.authed ?? true,
+    getAvailable: () => models,
+    getApiKeyAndHeaders: async () =>
+      options.apiKeyError ? { ok: false as const, error: options.apiKeyError } : { ok: true as const },
+  };
+}
+
+function fakeContext(options: {
+  provider: string;
+  hasUI: boolean;
+  pick?: string;
+  registry?: ReturnType<typeof fakeRegistry>;
+}): ExtensionContext {
+  return {
+    model: { provider: options.provider },
+    hasUI: options.hasUI,
+    modelRegistry: options.registry ?? fakeRegistry(),
+    ui: { select: async () => options.pick, notify: () => undefined },
+  } as unknown as ExtensionContext;
+}
+
+const event = {
+  preparation: {},
+  signal: new AbortController().signal,
+} as unknown as SessionBeforeCompactEvent;
+const logger = { warn: () => undefined } as unknown as BridgeLogger;
+
+function deps(ref: string, saved: string[] = []) {
+  return {
+    getConfig: () => ({ ...defaultConfig(), compactionModel: ref }),
+    saveCompactionModel: (picked: string) => saved.push(picked),
+    logger,
+  };
+}
+
+describe("compaction model resolution", () => {
+  test("parses provider/modelId and rejects malformed refs", () => {
+    expect(parseModelRef("openai/gpt-x")).toEqual({ provider: "openai", modelId: "gpt-x" });
+    expect(parseModelRef("openrouter/vendor/model")).toEqual({
+      provider: "openrouter",
+      modelId: "vendor/model",
+    });
+    expect(parseModelRef("nomodel")).toBeUndefined();
+    expect(parseModelRef("/x")).toBeUndefined();
+    expect(parseModelRef("x/")).toBeUndefined();
+  });
+
+  test("accepts a configured non-Antigravity model and rejects every unusable one", () => {
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: false });
+    expect(checkCompactionModel(ctx, "openai/gpt-x").ok).toBe(true);
+    expect(checkCompactionModel(ctx, "").ok).toBe(false);
+    expect(checkCompactionModel(ctx, `${PROVIDER_ID}/gemini-4-neon`).ok).toBe(false);
+    expect(checkCompactionModel(ctx, "openai/missing").ok).toBe(false);
+    const noAuth = fakeContext({ provider: PROVIDER_ID, hasUI: false, registry: fakeRegistry({ authed: false }) });
+    expect(checkCompactionModel(noAuth, "openai/gpt-x").ok).toBe(false);
+  });
+
+  test("candidates never include Antigravity models", () => {
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: false });
+    expect(listCompactionCandidates(ctx)).toEqual(["openai/gpt-x"]);
+  });
+});
+
+describe("session_before_compact hook", () => {
+  test("leaves compaction to Pi when the active model is not Antigravity", async () => {
+    const ctx = fakeContext({ provider: "openai", hasUI: false });
+    expect(await handleBeforeCompact(event, ctx, deps(""))).toBeUndefined();
+  });
+
+  test("cancels instead of falling back to a lossy checkpoint when headless with no model", async () => {
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: false });
+    expect(await handleBeforeCompact(event, ctx, deps(""))).toEqual({ cancel: true });
+  });
+
+  test("cancels instead of falling back to Antigravity when saving the picked model throws", async () => {
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: true, pick: "openai/gpt-x" });
+    const failingSave = {
+      ...deps(""),
+      saveCompactionModel: () => {
+        throw new Error("EACCES");
+      },
+    };
+    expect(await handleBeforeCompact(event, ctx, failingSave)).toEqual({ cancel: true });
+  });
+
+  test("first run asks the user to pick, saves the choice, and cancels when that model has no usable key", async () => {
+    const saved: string[] = [];
+    const registry = fakeRegistry({ apiKeyError: "no key" });
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: true, pick: "openai/gpt-x", registry });
+    const result = await handleBeforeCompact(event, ctx, deps("", saved));
+    expect(saved).toEqual(["openai/gpt-x"]);
+    expect(result).toEqual({ cancel: true });
+  });
+
+  test("cancels when the user dismisses the picker", async () => {
+    const saved: string[] = [];
+    const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: true, pick: undefined });
+    expect(await handleBeforeCompact(event, ctx, deps("", saved))).toEqual({ cancel: true });
+    expect(saved).toEqual([]);
+  });
+});
