@@ -10,16 +10,20 @@ export interface StreamPolicyDecision {
 }
 
 /**
- * Enforces Google Antigravity ToS Section 6(b): Antigravity must not be used as a raw
- * stateless inference backend for auxiliary Pi requests (compaction summaries, title
- * generation, recaps, one-off toolless completions).
+ * Keeps Antigravity out of stateless auxiliary work (compaction summaries, title
+ * generation, recaps), which it must not serve.
  *
- * Pi 1.8+ explicitly sets `options.streamKind = "main"` on primary agent-loop turns
- * and `"auxiliary"` on auxiliary requests. If `streamKind` is absent (older Pi hosts),
- * we allow only when a real `sessionId` is present and fail-closed otherwise.
+ * `streamKind` is the explicit signal, but it cannot be relied on alone: upstream Pi
+ * never sets it, and senpi sets only `"main"`. Both hosts hand every summary request a
+ * freshly generated `sessionId` (`options.sessionId ?? uuidv7()`), so a `sessionId` by
+ * itself does not mean an interactive turn. When the host's real session id is known,
+ * a mismatch identifies the request as auxiliary; when it is not, an absent
+ * `streamKind` with some `sessionId` is allowed, because refusing would break every
+ * main turn on a host that does not set it.
  */
 export function evaluateStreamPolicy(
   options: (SimpleStreamOptions & { streamKind?: StreamKind }) | undefined,
+  hostSessionId?: string,
 ): StreamPolicyDecision {
   const kind = options?.streamKind;
   if (kind === "auxiliary") {
@@ -42,6 +46,18 @@ export function evaluateStreamPolicy(
         "auxiliary_not_supported",
         "Antigravity ACP bridge requires an interactive session (streamKind='main' or sessionId). Stateless one-off calls are refused to stay within Antigravity ToS.",
         { retryable: false, details: { streamKind: "absent" } },
+      ),
+    };
+  }
+
+  if (kind !== "main" && hostSessionId && options?.sessionId && options.sessionId !== hostSessionId) {
+    return {
+      allowed: false,
+      reason: "Request carries a one-off sessionId, so it is a summary rather than this session's turn",
+      error: new BridgeError(
+        "auxiliary_not_supported",
+        "Antigravity ACP bridge does not serve stateless auxiliary requests (compaction summaries, title generation, recaps). Configure a separate API provider for auxiliary tasks.",
+        { retryable: false, details: { streamKind: kind ?? "absent", sessionMismatch: true } },
       ),
     };
   }

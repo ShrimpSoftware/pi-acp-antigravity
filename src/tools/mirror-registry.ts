@@ -46,8 +46,8 @@ export interface MirrorRecord {
   }>;
 }
 
-function normalizeStatus(status: string | undefined): MirrorRecord["status"] {
-  switch ((status ?? "").toLowerCase()) {
+function normalizeStatus(status: unknown): MirrorRecord["status"] {
+  switch ((typeof status === "string" ? status : "").toLowerCase()) {
     case "completed":
     case "done":
       return "completed";

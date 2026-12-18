@@ -96,8 +96,8 @@ export function isInternalBridgeToolCall(payload: AcpToolCallUpdatePayload): boo
 }
 
 export function classifyMirrorToolName(payload: AcpToolCallUpdatePayload): MirrorToolName {
-  const kind = (payload.kind ?? "").toLowerCase();
-  const title = (payload.title ?? "").toLowerCase();
+  const kind = (typeof payload.kind === "string" ? payload.kind : "").toLowerCase();
+  const title = (typeof payload.title === "string" ? payload.title : "").toLowerCase();
   const raw = isRecord(payload.rawInput) ? payload.rawInput : undefined;
 
   // Check explicit rawInput clues first for highest accuracy

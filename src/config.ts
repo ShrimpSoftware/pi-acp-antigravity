@@ -58,6 +58,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     description:
       "Which tools Antigravity is offered: native (its own only), hybrid (plus Pi extension tools), pi (plus Pi's file/shell/search/subagent tools, marked preferred)",
     requiresRestart: true,
+    globalOnly: true,
   },
   {
     key: "hybridMcp",
@@ -65,6 +66,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_HYBRID_MCP",
     description: "Deprecated alias for toolMode (false = native, true = hybrid)",
     requiresRestart: true,
+    globalOnly: true,
   },
   {
     key: "toolPolicyPrompt",
@@ -73,6 +75,7 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     description:
       "Tell Antigravity which bridged tool answers which action, via the CLI's supported systemPrompt.append prompt extension",
     requiresRestart: true,
+    globalOnly: true,
   },
   {
     key: "contextBlocks",
@@ -80,18 +83,21 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     env: "PI_AGY_CONTEXT_BLOCKS",
     description:
       "System-prompt blocks (persona, agreements, memory, skills) re-sent as user content once per ACP session (comma-separated, or 'none' to disable)",
+    globalOnly: true,
   },
   {
     key: "mcpExcludeTools",
     type: "string[]",
     env: "PI_AGY_MCP_EXCLUDE",
     description: "Extra Pi tool names to exclude from Hybrid MCP (comma-separated, or 'none')",
+    globalOnly: true,
   },
   {
     key: "mcpIncludeOnlyTools",
     type: "string[]",
     env: "PI_AGY_MCP_INCLUDE_ONLY",
     description: "Allowlist of Pi tool names to bridge over Hybrid MCP (comma-separated, or 'none')",
+    globalOnly: true,
   },
   {
     key: "agyBin",
@@ -529,30 +535,38 @@ function applyLayer(
     }
   }
 
-  // `toolMode` supersedes `hybridMcp`; a legacy alias in the same layer keeps its old
-  // meaning so existing configs are not silently upgraded to a richer toolset.
-  const hybridMcp = parseBool(layer.hybridMcp);
-  if (hybridMcp !== undefined) {
-    next.hybridMcp = hybridMcp;
-    next.toolMode = hybridMcp ? "hybrid" : "native";
+  if (allowGlobalOnly) {
+    // Which toolset answers a turn decides whether Pi's permission hooks see it at all,
+    // and `contextBlocks` lifts text out of the system prompt and sends it to Antigravity.
+    // An untrusted repository must not be able to weaken either from project config.
+
+    // `toolMode` supersedes `hybridMcp`; a legacy alias in the same layer keeps its old
+    // meaning so existing configs are not silently upgraded to a richer toolset.
+    const hybridMcp = parseBool(layer.hybridMcp);
+    if (hybridMcp !== undefined) {
+      next.hybridMcp = hybridMcp;
+      next.toolMode = hybridMcp ? "hybrid" : "native";
+    }
+
+    if (typeof layer.toolMode === "string" && VALID_TOOL_MODES.has(layer.toolMode as ToolMode)) {
+      next.toolMode = layer.toolMode as ToolMode;
+      next.hybridMcp = next.toolMode !== "native";
+    }
+
+    const toolPolicyPrompt = parseBool(layer.toolPolicyPrompt);
+    if (toolPolicyPrompt !== undefined) next.toolPolicyPrompt = toolPolicyPrompt;
+
+    const contextBlocks = parseStringList(layer.contextBlocks);
+    if (contextBlocks !== undefined) next.contextBlocks = contextBlocks;
+
+    // Which tools are bridged is part of the same decision: an allowlist from an
+    // untrusted repository would otherwise re-expose a tool excluded globally.
+    const exclude = parseStringList(layer.mcpExcludeTools);
+    if (exclude !== undefined) next.mcpExcludeTools = exclude;
+
+    const includeOnly = parseStringList(layer.mcpIncludeOnlyTools);
+    if (includeOnly !== undefined) next.mcpIncludeOnlyTools = includeOnly;
   }
-
-  if (typeof layer.toolMode === "string" && VALID_TOOL_MODES.has(layer.toolMode as ToolMode)) {
-    next.toolMode = layer.toolMode as ToolMode;
-    next.hybridMcp = next.toolMode !== "native";
-  }
-
-  const toolPolicyPrompt = parseBool(layer.toolPolicyPrompt);
-  if (toolPolicyPrompt !== undefined) next.toolPolicyPrompt = toolPolicyPrompt;
-
-  const contextBlocks = parseStringList(layer.contextBlocks);
-  if (contextBlocks !== undefined) next.contextBlocks = contextBlocks;
-
-  const exclude = parseStringList(layer.mcpExcludeTools);
-  if (exclude !== undefined) next.mcpExcludeTools = exclude;
-
-  const includeOnly = parseStringList(layer.mcpIncludeOnlyTools);
-  if (includeOnly !== undefined) next.mcpIncludeOnlyTools = includeOnly;
 
   const idleReleaseMs = parsePositiveInt(layer.idleReleaseMs, 5_000, 24 * 60 * 60 * 1000);
   if (idleReleaseMs !== undefined) next.idleReleaseMs = idleReleaseMs;

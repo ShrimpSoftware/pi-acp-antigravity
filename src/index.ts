@@ -51,6 +51,15 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     tasksWidget,
     getWorkingDirectory: () => latestCtx?.cwd ?? process.cwd(),
     getModelRegistry: () => latestCtx?.modelRegistry,
+    getHostSessionId: () => {
+      try {
+        const sm = latestCtx?.sessionManager as { getSessionId?: () => unknown } | undefined;
+        const id = sm?.getSessionId?.();
+        return typeof id === "string" && id.length > 0 ? id : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     getPersistedAnchor: async () => {
       try {
         const sm = latestCtx?.sessionManager as { getBranch?: () => unknown } | undefined;
@@ -329,6 +338,11 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
       },
       logger,
     });
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    latestCtx = ctx;
+    manager.abortOrphanedTurns("Pi's agent run ended");
   });
 
   pi.on("session_before_switch", async (_event, ctx) => {

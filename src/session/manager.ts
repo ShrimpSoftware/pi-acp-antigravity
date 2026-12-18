@@ -49,6 +49,7 @@ import {
   checkHistoryDivergence,
   findLatestAcpSessionIdFromMessages,
   fingerprintMessages,
+  highestTurnForAcpSession,
 } from "./anchor.js";
 import {
   delegateAuxiliaryStream,
@@ -84,8 +85,13 @@ export interface SessionBinding {
   thoughtLevel?: string;
   mode: AgyExecutionMode;
   mcpFingerprint: string;
-  /** Fingerprint of the standing context blocks already delivered to this ACP session. */
+  /** Fingerprint of the standing context blocks this ACP session has acknowledged. */
   contextFingerprint?: string;
+  /** Sent on the live turn; promoted to `contextFingerprint` only once that turn commits. */
+  pendingContextFingerprint?: string;
+  /** Bridged-tool catalog the session's tool policy describes. */
+  toolPolicyFingerprint?: string;
+  pendingToolPolicyFingerprint?: string;
   lastActiveAt: number;
   anchor?: SessionAnchor;
   lastCatalog?: ClassifiedBridgeCatalog;
@@ -101,6 +107,8 @@ export interface BridgeSessionManagerOptions {
   getPersistedAnchor?: () => SessionAnchor | undefined | Promise<SessionAnchor | undefined>;
   getWorkingDirectory?: () => string;
   getModelRegistry?: () => CompactionModelRegistry | undefined;
+  /** The host's real session id, used to tell an interactive turn from a summary request. */
+  getHostSessionId?: () => string | undefined;
 }
 
 function defaultTransportFactory(options: {
@@ -364,7 +372,7 @@ export class BridgeSessionManager {
       providerThinkingLevel: desiredThought,
     });
 
-    const policy = evaluateStreamPolicy(options);
+    const policy = evaluateStreamPolicy(options, this.options.getHostSessionId?.());
     if (!policy.allowed) {
       const ref = this.activeConfig.compactionModel;
       const delegated = delegateAuxiliaryStream(
@@ -374,7 +382,9 @@ export class BridgeSessionManager {
         options?.signal,
       );
       if (delegated.ok) {
-        this.options.logger.info(
+        // warn, not info: info is debug-gated, and a request answered by a different
+        // provider must leave a trace in the default log.
+        this.options.logger.warn(
           "stream.auxiliary_delegated",
           `Auxiliary request answered by ${delegated.ref} instead of Antigravity (${policy.reason})`,
         );
@@ -406,6 +416,27 @@ export class BridgeSessionManager {
     });
 
     return writer.stream;
+  }
+
+  /**
+   * Pi's agent run ended while an ACP turn is still open. Neither host re-enters the
+   * provider after an abort, so without this the Antigravity turn keeps running
+   * server-side and its output surfaces against the next prompt.
+   */
+  abortOrphanedTurns(reason: string): number {
+    let aborted = 0;
+    for (const binding of this.bindings.values()) {
+      if (binding.dead || !binding.coordinator.hasPendingContinuation) continue;
+      binding.coordinator.abortActiveTurn(reason);
+      aborted += 1;
+    }
+    if (aborted > 0) {
+      this.options.logger.warn(
+        "session.orphaned_turn_aborted",
+        `Pi's run ended with ${aborted} Antigravity turn(s) still open: ${reason}`,
+      );
+    }
+    return aborted;
   }
 
   async dropBinding(key: string): Promise<void> {
@@ -470,8 +501,24 @@ export class BridgeSessionManager {
     const tail = extractContextTail(context.messages);
 
     // 1. Continuation of an active or buffered in-flight turn (tool results or mid-turn steering!)
+    // A continuation only makes sense while the ACP turn is genuinely live. An orphaned
+    // turn's buffered output must never be handed back as the answer to a new prompt -
+    // doing so also means the new prompt is never sent to Antigravity at all.
     const existing = this.bindings.get(sessionKey);
-    if (existing && !existing.dead && existing.coordinator.hasPendingContinuation) {
+    const canContinue =
+      existing !== undefined &&
+      !existing.dead &&
+      existing.coordinator.hasPendingContinuation &&
+      (existing.coordinator.isTurnActive || tail.trailingUsers.length === 0);
+    if (!canContinue && existing && !existing.dead && existing.coordinator.hasPendingContinuation) {
+      this.options.logger.warn(
+        "session.stale_turn_discarded",
+        "Discarding buffered output from a turn that is no longer active so the new prompt is sent",
+        { sessionKey },
+      );
+      existing.coordinator.abortActiveTurn("Superseded by a new user prompt");
+    }
+    if (canContinue && existing) {
       existing.lastActiveAt = Date.now();
       const steeringBlocks =
         tail.trailingUsers.length > 0 ? mergeUserMessagesToAcpBlocks(tail.trailingUsers) : [];
@@ -501,7 +548,26 @@ export class BridgeSessionManager {
           });
 
     // 4. Divergence check against persisted or in-memory anchor
-    const persistedAnchor = existing?.anchor ?? (await this.options.getPersistedAnchor?.());
+    const storedAnchor = existing?.anchor ?? (await this.options.getPersistedAnchor?.());
+
+    // An anchor written by a different Pi session (a `/fork`, or a transcript copied
+    // into a new session) still validates, so it would both pass the divergence check
+    // and resume the ACP session that still holds the turns the fork dropped.
+    const hostSessionId = this.options.getHostSessionId?.();
+    const anchorIsOurs =
+      storedAnchor !== undefined &&
+      (storedAnchor.piSessionId === undefined ||
+        hostSessionId === undefined ||
+        storedAnchor.piSessionId === hostSessionId);
+    if (storedAnchor && !anchorIsOurs) {
+      this.options.logger.warn(
+        "session.anchor_foreign",
+        "Anchor belongs to another Pi session (fork or copied transcript); starting a fresh Antigravity session",
+        { sessionKey, anchorSession: storedAnchor.acpSessionId },
+      );
+    }
+    const persistedAnchor = anchorIsOurs ? storedAnchor : undefined;
+
     const divergence = checkHistoryDivergence(context.messages, persistedAnchor);
     if (divergence.status === "diverged") {
       this.options.logger.warn("session.diverged", divergence.reason, {
@@ -518,7 +584,11 @@ export class BridgeSessionManager {
     const resumeSessionId =
       existing && !existing.dead
         ? existing.acpSessionId
-        : persistedAnchor?.acpSessionId ?? findLatestAcpSessionIdFromMessages(context.messages);
+        : persistedAnchor
+          ? persistedAnchor.acpSessionId
+          : storedAnchor
+            ? undefined
+            : findLatestAcpSessionIdFromMessages(context.messages);
 
     const binding = await this.ensureBinding({
       key: sessionKey,
@@ -527,6 +597,9 @@ export class BridgeSessionManager {
       thoughtLevel: desiredThought,
       classified,
       resumeSessionId,
+      initialTurnNumber: resumeSessionId
+        ? highestTurnForAcpSession(context.messages, resumeSessionId)
+        : 0,
       signal,
     });
 
@@ -547,10 +620,21 @@ export class BridgeSessionManager {
     // 7. Start the ACP turn with ONLY the new user message blocks (text + images, zero replay!)
     const promptBlocks = mergeUserMessagesToAcpBlocks(tail.trailingUsers);
 
+    const refreshedPolicy = this.pendingToolPolicy(binding, classified);
+    if (refreshedPolicy) {
+      promptBlocks.unshift({ type: "text", text: refreshedPolicy.text });
+      binding.pendingToolPolicyFingerprint = refreshedPolicy.fingerprint;
+      this.options.logger.info(
+        "turn.tool_policy_refresh",
+        "Pi's bridged toolset changed; re-stating the tool policy for this session",
+        { sessionKey, tools: classified.bridged.length },
+      );
+    }
+
     const standingContext = this.pendingStandingContext(binding, context);
     if (standingContext) {
       promptBlocks.unshift({ type: "text", text: standingContext.text });
-      binding.contextFingerprint = standingContext.fingerprint;
+      binding.pendingContextFingerprint = standingContext.fingerprint;
       this.options.logger.info(
         "turn.context_blocks",
         `Delivered standing context (${standingContext.names.join(", ")}) to the ACP session`,
@@ -582,6 +666,24 @@ export class BridgeSessionManager {
    * content once per ACP session, and again only when it changes - Antigravity keeps it
    * in its own server-side history, so re-sending every turn would waste the window.
    */
+  /**
+   * The policy rides on `session/new`, so a toolset that changes mid-session (an extension
+   * loading or unloading) would leave Antigravity following a stale list of tool names.
+   */
+  private pendingToolPolicy(
+    binding: SessionBinding,
+    classified: ClassifiedBridgeCatalog,
+  ): { text: string; fingerprint: string } | undefined {
+    if (!this.activeConfig.toolPolicyPrompt) return undefined;
+    if (binding.toolPolicyFingerprint === undefined) return undefined;
+    if (binding.toolPolicyFingerprint === classified.fingerprint) return undefined;
+    if (binding.pendingToolPolicyFingerprint === classified.fingerprint) return undefined;
+
+    const text = buildToolPolicyAppend(classified.bridged, this.activeConfig.toolMode);
+    if (!text) return undefined;
+    return { text, fingerprint: classified.fingerprint };
+  }
+
   private pendingStandingContext(
     binding: SessionBinding,
     context: Context,
@@ -597,6 +699,7 @@ export class BridgeSessionManager {
 
     const fingerprint = fingerprintContextBlocks(blocks);
     if (fingerprint === binding.contextFingerprint) return undefined;
+    if (fingerprint === binding.pendingContextFingerprint) return undefined;
 
     const text = formatContextBlocks(blocks);
     if (!text) return undefined;
@@ -610,7 +713,20 @@ export class BridgeSessionManager {
     messagesSnapshot: Context["messages"],
   ): void {
     void writer.stream.result().then((finalMsg) => {
-      if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") return;
+      if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") {
+        // The turn never landed, so anything it carried must be sent again.
+        binding.pendingContextFingerprint = undefined;
+        binding.pendingToolPolicyFingerprint = undefined;
+        return;
+      }
+      if (binding.pendingContextFingerprint) {
+        binding.contextFingerprint = binding.pendingContextFingerprint;
+        binding.pendingContextFingerprint = undefined;
+      }
+      if (binding.pendingToolPolicyFingerprint) {
+        binding.toolPolicyFingerprint = binding.pendingToolPolicyFingerprint;
+        binding.pendingToolPolicyFingerprint = undefined;
+      }
       const committedMessages = [...messagesSnapshot, finalMsg];
       const anchor: SessionAnchor = {
         version: CURRENT_ANCHOR_VERSION,
@@ -623,6 +739,9 @@ export class BridgeSessionManager {
         ...(finalMsg.responseId ? { lastResponseId: finalMsg.responseId } : {}),
         lastMessageFingerprint: fingerprintMessages(committedMessages),
         mcpFingerprint: binding.mcpFingerprint,
+        ...(this.options.getHostSessionId?.()
+          ? { piSessionId: this.options.getHostSessionId() }
+          : {}),
         ...(binding.contextFingerprint ? { contextFingerprint: binding.contextFingerprint } : {}),
         updatedAt: Date.now(),
       };
@@ -638,6 +757,7 @@ export class BridgeSessionManager {
     thoughtLevel?: string;
     classified: ClassifiedBridgeCatalog;
     resumeSessionId?: string;
+    initialTurnNumber?: number;
     signal?: AbortSignal;
   }): Promise<SessionBinding> {
     const existing = this.bindings.get(params.key);
@@ -781,6 +901,7 @@ export class BridgeSessionManager {
         mcpServer,
         tasksWidget: this.options.tasksWidget,
         logger: this.options.logger,
+        ...(params.initialTurnNumber ? { initialTurnNumber: params.initialTurnNumber } : {}),
         toolBatchDebounceMs: this.activeConfig.toolBatchDebounceMs,
         toolBatchMaxMs: this.activeConfig.toolBatchMaxMs,
         watchdogIdleMs: this.activeConfig.watchdogIdleMs,
@@ -805,6 +926,7 @@ export class BridgeSessionManager {
         thoughtLevel: params.thoughtLevel,
         mode: this.currentMode,
         mcpFingerprint: params.classified.fingerprint,
+        ...(policyAppend ? { toolPolicyFingerprint: params.classified.fingerprint } : {}),
         lastActiveAt: Date.now(),
         lastCatalog: params.classified,
         dead: false,

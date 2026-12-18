@@ -139,6 +139,8 @@ export interface SessionAnchor {
   mcpFingerprint: string;
   /** Standing context blocks already delivered to this ACP session, so a resume does not repeat them. */
   contextFingerprint?: string;
+  /** Pi session that owns this ACP session; a fork or copied transcript must not resume it. */
+  piSessionId?: string;
   updatedAt: number;
 }
 

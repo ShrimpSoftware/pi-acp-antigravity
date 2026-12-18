@@ -107,12 +107,12 @@ Precedence: **Environment variables (`PI_AGY_*`) > `.pi/antigravity-bridge.json`
 | --- | --- | --- | --- |
 | `mode` | `PI_AGY_MODE` | `"auto"` | ACP execution mode (`default`, `accept-edits`, `auto`, `plan`); in `auto` the bridge also approves permission requests Antigravity still raises, after project deny rules |
 | `headlessPermissionPolicy` | `PI_AGY_HEADLESS_PERMISSION` | `"fail-closed"` | Headless RPC permission policy (`fail-closed` or `allow-safe`) |
-| `toolMode` | `PI_AGY_TOOL_MODE` | `"pi"` | Which tools Antigravity is offered: `pi` (Pi's own file/shell/search/subagent tools too, marked preferred), `hybrid` (only Pi extension tools), `native` (no MCP bridge). See [Tool Modes](#tool-modes) |
-| `hybridMcp` | `PI_AGY_HYBRID_MCP` | `true` | **Deprecated** alias for `toolMode`: `false` means `native`, `true` means `hybrid`. Set `toolMode` instead |
-| `toolPolicyPrompt` | `PI_AGY_TOOL_POLICY_PROMPT` | `true` | Tell Antigravity which bridged tool answers which action, via the CLI's supported `systemPrompt.append` prompt extension |
-| `contextBlocks` | `PI_AGY_CONTEXT_BLOCKS` | `senpi-memory, self, agreements, memory, available_skills` | System-prompt blocks re-sent as user content once per ACP session (comma-separated, or `none` to disable). See [Standing Context](#standing-context-memory-agreements-skills) |
-| `mcpExcludeTools` | `PI_AGY_MCP_EXCLUDE` | `[]` | Extra Pi tool names excluded from Hybrid MCP (comma-separated, or `none`) |
-| `mcpIncludeOnlyTools` | `PI_AGY_MCP_INCLUDE_ONLY` | `[]` | Optional allowlist of Pi tool names bridged via Hybrid MCP |
+| `toolMode` *(global-only)* | `PI_AGY_TOOL_MODE` | `"pi"` | Which tools Antigravity is offered: `pi` (Pi's own file/shell/search/subagent tools too, marked preferred), `hybrid` (only Pi extension tools), `native` (no MCP bridge). See [Tool Modes](#tool-modes) |
+| `hybridMcp` *(global-only)* | `PI_AGY_HYBRID_MCP` | `true` | **Deprecated** alias for `toolMode`: `false` means `native`, `true` means `hybrid`. Set `toolMode` instead |
+| `toolPolicyPrompt` *(global-only)* | `PI_AGY_TOOL_POLICY_PROMPT` | `true` | Tell Antigravity which bridged tool answers which action, via the CLI's supported `systemPrompt.append` prompt extension |
+| `contextBlocks` *(global-only)* | `PI_AGY_CONTEXT_BLOCKS` | `senpi-memory, self, agreements, memory, available_skills` | System-prompt blocks re-sent as user content once per ACP session (comma-separated, or `none` to disable). See [Standing Context](#standing-context-memory-agreements-skills) |
+| `mcpExcludeTools` *(global-only)* | `PI_AGY_MCP_EXCLUDE` | `[]` | Pi tool names never bridged. Checked before the allowlist, so an allowlist cannot re-admit them |
+| `mcpIncludeOnlyTools` *(global-only)* | `PI_AGY_MCP_INCLUDE_ONLY` | `[]` | Optional allowlist of Pi tool names bridged via MCP |
 | `agyBin` | `PI_AGY_BIN` | `"agy"` | Path or binary name for official Antigravity CLI |
 | `additionalDirs` | `PI_AGY_ADD_DIRS` | `[]` | Extra workspace directories passed via `--add-dir` |
 | `disableTelemetry` | `PI_AGY_DISABLE_TELEMETRY` | `false` | Pass `--disable-telemetry` to `agy acp` workers |
@@ -139,7 +139,7 @@ Example commands:
 /agy reset debug
 ```
 
-> **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, `mode`, and `compactionModel`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`, preventing untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, weakening permission defaults, or redirecting your conversation to another model provider.
+> **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, `mode`, `compactionModel`, `toolMode`, `hybridMcp`, `toolPolicyPrompt`, `contextBlocks`, `mcpExcludeTools`, and `mcpIncludeOnlyTools`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`. That prevents untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, weakening permission defaults, redirecting your conversation to another model provider, pushing work back onto Antigravity's native tools (which run before Pi's permission hooks), naming extra blocks to lift out of your system prompt, or re-admitting a bridged tool you excluded.
 
 ## Standing Context (memory, agreements, skills)
 

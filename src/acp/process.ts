@@ -85,6 +85,16 @@ export function spawnAgyAcpProcess(options: {
   }
 
   activeChildren.add(child);
+
+  // A worker that exits while a large prompt is still being written raises EPIPE on
+  // stdin. Unhandled, that is an uncaught exception and the host goes down with it;
+  // the turn's own error path already reports the dead worker.
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    stream.on("error", (err: NodeJS.ErrnoException) => {
+      options.logger?.debug("acp.stream_error", err?.code ?? err?.message ?? "stream error");
+    });
+  }
+
   const stderrLines: string[] = [];
   let stderrBuf = "";
 

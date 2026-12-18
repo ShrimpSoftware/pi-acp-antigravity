@@ -106,6 +106,21 @@ export class TasksWidgetController {
     this.renderWidget();
   }
 
+  /**
+   * Mirrors `MirrorRegistry.settleAllOpen`: a turn that ends while a subagent card is
+   * open leaves the task `in_progress` forever, and `hasActiveBackgroundWork()` then
+   * blocks the idle reaper from ever releasing a warm worker.
+   */
+  settleOpenTasks(status: BackgroundTaskInfo["status"] = "failed"): void {
+    let changed = false;
+    for (const [id, task] of this.tasks) {
+      if (task.status !== "pending" && task.status !== "in_progress") continue;
+      this.tasks.set(id, { ...task, status, updatedAt: Date.now() });
+      changed = true;
+    }
+    if (changed) this.renderWidget();
+  }
+
   clearAll(): void {
     this.planEntries = [];
     this.tasks.clear();

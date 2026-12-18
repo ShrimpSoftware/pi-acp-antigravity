@@ -428,10 +428,13 @@ export class HybridMcpServer {
           );
           resolve(
             makeToolError(
-              `Pi tool "${tool.piName}" is still running after ${Math.round(this.options.preDetachMs / 1000)}s (pre-detached ahead of Antigravity's 180s MCP timeout so this turn stays healthy). Check task/command status or run long work in the background.`,
+              `Pi tool "${tool.piName}" was not completed within ${Math.round(this.options.preDetachMs / 1000)}s and has been detached ahead of Antigravity's 180s MCP timeout. It will not run, and no result will be returned for this call. Re-issue it, or run long work in the background.`,
             ),
           );
           queueMicrotask(() => abortController.abort());
+          // Nobody can receive this call's result any more, so release the invocation:
+          // the coordinator drops it if Pi has not started it yet.
+          abortController.abort();
         }, this.options.preDetachMs);
         preDetachTimer.unref?.();
       });

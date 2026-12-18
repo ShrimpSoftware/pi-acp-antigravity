@@ -176,6 +176,7 @@ function createHarness(
     onAnchorUpdate?: (a: SessionAnchor) => void;
     getPersistedAnchor?: () => SessionAnchor | undefined;
     getModelRegistry?: () => never;
+    getHostSessionId?: () => string | undefined;
   } = {},
 ) {
   const mock = new MockAgyAcpServer({ onPrompt });
@@ -192,6 +193,7 @@ function createHarness(
     onAnchorUpdate: extraManagerOptions.onAnchorUpdate,
     getPersistedAnchor: extraManagerOptions.getPersistedAnchor,
     getModelRegistry: extraManagerOptions.getModelRegistry,
+    getHostSessionId: extraManagerOptions.getHostSessionId,
     transportFactory: ({ handlers }) => ({
       client: mock.createClient(handlers),
       dispose: async () => undefined,
@@ -493,7 +495,9 @@ describe("Bridge end-to-end integration flows", () => {
       expect(mcpResponses[1]!.isError).toBe(false);
       expect(mcpResponses[1]!.text).toBe("fetched:fast");
       expect(mcpResponses[2]!.isError).toBe(true);
-      expect(mcpResponses[2]!.text).toContain("pre-detached");
+      expect(mcpResponses[2]!.text).toContain("has been detached");
+      // Nobody can receive its result any more, so it must not run later either.
+      expect(mcpResponses[2]!.text).toContain("will not run");
       expect(res.finalMessage.stopReason).toBe("stop");
     } finally {
       releaseSlowTool.resolve();
@@ -1306,6 +1310,41 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("24d. A toolset change mid-session re-states the tool policy", async () => {
+    const receivedPrompts: unknown[][] = [];
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      receivedPrompts.push(params.prompt as unknown[]);
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const tools = makePiTools();
+      const messages: Message[] = [{ role: "user", content: "one", timestamp: 1 }];
+
+      await drivePiTurn({ manager, sessionId: "s-policy-refresh", messages, tools });
+      expect(JSON.stringify(receivedPrompts[0])).not.toContain("call_mcp_tool");
+
+      // An extension loads: Pi's toolset grows, so the session's policy is now stale.
+      const grown: Tool[] = [
+        ...tools,
+        {
+          name: "linear_issue",
+          description: "Manage Linear issues",
+          parameters: { type: "object", properties: { id: { type: "string" } } } as never,
+        },
+      ];
+      messages.push({ role: "user", content: "two", timestamp: 2 });
+      await drivePiTurn({ manager, sessionId: "s-policy-refresh", messages, tools: grown });
+
+      const refreshed = JSON.stringify(receivedPrompts.at(-1));
+      expect(refreshed).toContain("call_mcp_tool");
+      expect(refreshed).toContain("pi_linear_issue");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("24c. A resumed session carries the tool policy too", async () => {
     const { manager, mock } = createHarness(async ({ sendUpdate }) => {
       sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
@@ -1413,6 +1452,47 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("23c. A turn that fails re-sends the standing context on the next attempt", async () => {
+    const receivedPrompts: unknown[][] = [];
+    let failNext = true;
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      receivedPrompts.push(params.prompt as unknown[]);
+      if (failNext) {
+        failNext = false;
+        throw new Error("worker exploded mid-turn");
+      }
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    const systemPrompt = "<agreements>\n- keep it short\n</agreements>";
+
+    try {
+      const model = manager.getModels()[0]!;
+      const first = await manager
+        .stream(
+          model,
+          { systemPrompt, messages: [{ role: "user", content: "one", timestamp: 1 }] },
+          { sessionId: "s-ctx-retry" },
+        )
+        .result();
+      expect(first.stopReason).toBe("error");
+
+      await manager
+        .stream(
+          model,
+          { systemPrompt, messages: [{ role: "user", content: "two", timestamp: 2 }] },
+          { sessionId: "s-ctx-retry" },
+        )
+        .result();
+
+      // The context rode on the failed turn, so it must ride again on the next one.
+      expect(JSON.stringify(receivedPrompts.at(-1))).toContain("keep it short");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("23b. Disabling contextBlocks sends nothing but the user's own text", async () => {
     const receivedPrompts: unknown[][] = [];
     const { manager } = createHarness(
@@ -1438,6 +1518,186 @@ describe("Bridge end-to-end integration flows", () => {
         .result();
 
       expect(receivedPrompts[0]).toEqual([{ type: "text", text: "hello" }]);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("25. A summary request carrying a one-off sessionId never reaches Antigravity", async () => {
+    let promptCalls = 0;
+    const summaryModel = { provider: "openai", id: "gpt-x" };
+    const summaryStream = { kind: "delegated" };
+    const registry = {
+      find: (provider: string, id: string) =>
+        provider === summaryModel.provider && id === summaryModel.id ? summaryModel : undefined,
+      hasConfiguredAuth: () => true,
+      getAvailable: () => [summaryModel],
+      streamSimple: () => summaryStream,
+    };
+
+    const { manager } = createHarness(
+      async () => {
+        promptCalls += 1;
+        return { stopReason: "end_turn" };
+      },
+      { compactionModel: "openai/gpt-x" },
+      {
+        getModelRegistry: () => registry as never,
+        getHostSessionId: () => "pi-session-1",
+      },
+    );
+
+    try {
+      const model = manager.getModels()[0]!;
+      const ctx: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+
+      // Both hosts generate a fresh uuid for summary requests, so the id will not match.
+      const summary = manager.stream(model, ctx, { sessionId: "019417c1-one-off-uuid" });
+      expect(summary).toBe(summaryStream as never);
+      expect(promptCalls).toBe(0);
+
+      // The session's own turn still goes to Antigravity.
+      const real = await manager.stream(model, ctx, { sessionId: "pi-session-1" }).result();
+      expect(real.stopReason).toBe("stop");
+      expect(promptCalls).toBe(1);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("26. An orphaned Antigravity turn is cancelled when Pi's run ends", async () => {
+    const turnReleased = deferred<void>();
+    let cancelled = false;
+    const { manager } = createHarness(async ({ sendUpdate, signal }) => {
+      sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "native-1",
+        kind: "execute",
+        title: "Run tests",
+        rawInput: { CommandLine: "npm test" },
+        status: "in_progress",
+      });
+      signal?.addEventListener("abort", () => {
+        cancelled = true;
+        turnReleased.resolve();
+      });
+      await turnReleased.promise;
+      return { stopReason: "cancelled" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const slice = await manager
+        .stream(
+          model,
+          { messages: [{ role: "user", content: "run the tests", timestamp: 1 }] },
+          { sessionId: "s-orphan" },
+        )
+        .result();
+      expect(slice.stopReason).toBe("toolUse");
+
+      // Pi's run ends here (user pressed Escape); neither host calls the provider again.
+      expect(manager.abortOrphanedTurns("Pi's agent run ended")).toBe(1);
+      await turnReleased.promise;
+      expect(cancelled).toBe(true);
+      expect(manager.getActiveBinding("s-orphan")?.coordinator.isTurnActive).toBe(false);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("27. A new prompt is never answered from an orphaned turn's buffered output", async () => {
+    const prompts: string[] = [];
+    const firstTurnHeld = deferred<void>();
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      prompts.push(JSON.stringify(params.prompt));
+      if (prompts.length === 1) {
+        sendUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-1",
+          kind: "execute",
+          title: "Run tests",
+          rawInput: { CommandLine: "npm test" },
+          status: "in_progress",
+        });
+        await firstTurnHeld.promise;
+        return { stopReason: "cancelled" };
+      }
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer two" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "one", timestamp: 1 }];
+      const slice = await manager
+        .stream(model, { messages: [...messages] }, { sessionId: "s-stale" })
+        .result();
+      expect(slice.stopReason).toBe("toolUse");
+      messages.push(slice);
+
+      // Pi's run ended (Escape): the ACP turn is orphaned with output still buffered.
+      manager.abortOrphanedTurns("Pi's agent run ended");
+      firstTurnHeld.resolve();
+
+      messages.push({ role: "user", content: "two", timestamp: 2 });
+      const second = await manager
+        .stream(model, { messages: [...messages] }, { sessionId: "s-stale" })
+        .result();
+
+      const text = second.content
+        .filter((b) => b.type === "text")
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+      expect(text).toContain("answer two");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("two");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("28. An anchor from another Pi session is not resumed", async () => {
+    const resumed: string[] = [];
+    const { manager, mock } = createHarness(
+      async ({ sendUpdate }) => {
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+      {},
+      {
+        // Pi passes its own session id on a main turn, so these match in practice.
+        getHostSessionId: () => "s-forked",
+        getPersistedAnchor: () => ({
+          version: 2,
+          acpSessionId: "acp-from-session-A",
+          cwd: process.cwd(),
+          modelId: "gemini-4-neon",
+          mode: "auto",
+          turnCount: 3,
+          lastMessageFingerprint: "",
+          mcpFingerprint: "",
+          piSessionId: "pi-session-A",
+          updatedAt: Date.now(),
+        }),
+      },
+    );
+
+    try {
+      const turn = await drivePiTurn({
+        manager,
+        sessionId: "s-forked",
+        messages: [{ role: "user", content: "hello from the fork", timestamp: 1 }],
+      });
+      expect(turn.finalMessage.stopReason).toBe("stop");
+
+      for (const call of mock.receivedMethods) {
+        if (call.method === "session/resume") {
+          resumed.push(String((call.params as { sessionId?: string })?.sessionId));
+        }
+      }
+      expect(resumed).toEqual([]);
+      expect(mock.receivedMethods.some((m) => m.method === "session/new")).toBe(true);
     } finally {
       await manager.shutdown();
     }

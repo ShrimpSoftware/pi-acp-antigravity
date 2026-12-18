@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
@@ -14,18 +15,27 @@ import type { AgyExecutionMode, HeadlessPermissionPolicy } from "../types.js";
 const SAFE_PERMISSION_KINDS = new Set(["read", "search", "fetch", "think"]);
 const READ_PERMISSION_KINDS = new Set(["read", "search"]);
 const WRITE_PERMISSION_KINDS = new Set(["edit", "write", "delete", "move"]);
+/** Matches the shell kinds `classifyMirrorToolName` recognises. */
+const SHELL_PERMISSION_KINDS = new Set(["execute", "bash", "terminal", "shell"]);
 
 export interface ProjectPermissionRules {
   readonly mode?: string;
   readonly denyRead: readonly string[];
   readonly denyWrite: readonly string[];
+  /** The file exists but could not be parsed: deny everything it was meant to govern. */
+  readonly unreadable?: boolean;
 }
+
+export const PERMISSION_RULES_FILE = ".pi/permission-mode.json";
+
+/** Paths matched case-insensitively, because the filesystem is. */
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
 function toPosix(p: string): string {
   return p.replace(/\\/g, "/");
 }
 
-function globToRegExp(pattern: string): RegExp {
+function globToRegExp(pattern: string, flags = ""): RegExp {
   const normalized = toPosix(pattern.trim()).replace(/^\.\//, "");
   let regex = "^";
   let i = 0;
@@ -51,7 +61,13 @@ function globToRegExp(pattern: string): RegExp {
     }
   }
   regex += "$";
-  return new RegExp(regex);
+  return new RegExp(regex, flags);
+}
+
+function expandHome(pattern: string): string {
+  if (pattern === "~") return toPosix(os.homedir());
+  if (pattern.startsWith("~/")) return toPosix(path.join(os.homedir(), pattern.slice(2)));
+  return pattern;
 }
 
 export function loadProjectPermissionRules(cwd: string): ProjectPermissionRules | undefined {
@@ -66,14 +82,17 @@ export function loadProjectPermissionRules(cwd: string): ProjectPermissionRules 
     const denyWrite = toStringArray(raw.denyWrite);
     const mode = typeof raw.mode === "string" ? raw.mode : undefined;
     if (denyRead.length === 0 && denyWrite.length === 0 && !mode) return undefined;
-    return { mode, denyRead, denyWrite };
+    // The rules file governs itself: an agent that can rewrite it can lift every rule.
+    return { mode, denyRead, denyWrite: [...denyWrite, PERMISSION_RULES_FILE] };
   } catch {
-    return undefined;
+    // A file that exists but does not parse means the user intended restrictions we
+    // cannot read. Failing open would silently grant everything they tried to deny.
+    return { denyRead: [], denyWrite: [], unreadable: true };
   }
 }
 
 export function matchesPermissionPattern(targetPath: string, pattern: string, cwd: string): boolean {
-  const cleanPattern = toPosix(pattern.trim()).replace(/^\.\//, "").replace(/\/+$/, "");
+  const cleanPattern = expandHome(toPosix(pattern.trim()).replace(/^\.\//, "")).replace(/\/+$/, "");
   if (!cleanPattern) return false;
 
   const absTarget = path.isAbsolute(targetPath)
@@ -84,18 +103,28 @@ export function matchesPermissionPattern(targetPath: string, pattern: string, cw
   const rawPosix = toPosix(targetPath).replace(/^\.\//, "");
 
   const candidates = [relTarget, absPosix, rawPosix];
+  const eq = (a: string, b: string): boolean =>
+    CASE_INSENSITIVE_FS ? a.toLowerCase() === b.toLowerCase() : a === b;
+
   // Directory prefix match when pattern has no glob wildcards
   if (!/[*?]/.test(cleanPattern)) {
     for (const candidate of candidates) {
-      if (candidate === cleanPattern || candidate.startsWith(`${cleanPattern}/`)) {
+      if (eq(candidate, cleanPattern) || candidate.startsWith(`${cleanPattern}/`)) {
         return true;
       }
     }
-    if (path.basename(absPosix) === cleanPattern) return true;
+    if (eq(path.basename(absPosix), cleanPattern)) return true;
   }
 
-  const re = globToRegExp(cleanPattern);
-  return candidates.some((c) => re.test(c));
+  const re = globToRegExp(cleanPattern, CASE_INSENSITIVE_FS ? "i" : "");
+  if (candidates.some((c) => re.test(c))) return true;
+
+  // A pattern naming no directory (`.env*`, `*.pem`) is about the file itself wherever
+  // it sits, so it is also tested against the basename.
+  if (!cleanPattern.includes("/")) {
+    return re.test(path.basename(absPosix));
+  }
+  return false;
 }
 
 function extractTargetPaths(params: AcpRequestPermissionParams): string[] {
@@ -105,7 +134,19 @@ function extractTargetPaths(params: AcpRequestPermissionParams): string[] {
       ? (params.toolCall.rawInput as Record<string, unknown>)
       : undefined;
   if (raw) {
-    for (const key of ["TargetFile", "AbsolutePath", "path", "file", "filePath", "DirectoryPath", "SearchPath"]) {
+    for (const key of [
+      "TargetFile",
+      "AbsolutePath",
+      "path",
+      "file",
+      "filePath",
+      "file_path",
+      "DirectoryPath",
+      "SearchPath",
+      "SearchDirectory",
+      "Uri",
+      "url",
+    ]) {
       const val = raw[key];
       if (typeof val === "string" && val.trim().length > 0) {
         paths.push(val.trim());
@@ -126,7 +167,13 @@ export function evaluateProjectPermissionRules(
   cwd: string,
 ): { allowed: true } | { allowed: false; reason: string } {
   if (!rules) return { allowed: true };
-  const kind = (params.toolCall.kind ?? "").toLowerCase();
+  if (rules.unreadable) {
+    return {
+      allowed: false,
+      reason: `${PERMISSION_RULES_FILE} exists but could not be parsed, so its restrictions cannot be applied. Fix the file or remove it.`,
+    };
+  }
+  const kind = (typeof params.toolCall.kind === "string" ? params.toolCall.kind : "").toLowerCase();
   const targetPaths = extractTargetPaths(params);
 
   if (READ_PERMISSION_KINDS.has(kind)) {
@@ -149,7 +196,22 @@ export function evaluateProjectPermissionRules(
     }
   }
 
-  if (kind === "execute" || kind === "bash") {
+  // A kind we do not recognise (absent, "other", "fetch", a future one) must not skip
+  // the rules: check its paths against both lists rather than neither.
+  if (!READ_PERMISSION_KINDS.has(kind) && !WRITE_PERMISSION_KINDS.has(kind) && !SHELL_PERMISSION_KINDS.has(kind)) {
+    for (const target of targetPaths) {
+      for (const pat of [...rules.denyRead, ...rules.denyWrite]) {
+        if (matchesPermissionPattern(target, pat, cwd)) {
+          return {
+            allowed: false,
+            reason: `Blocked by ${PERMISSION_RULES_FILE} rule (${pat}): ${target}`,
+          };
+        }
+      }
+    }
+  }
+
+  if (SHELL_PERMISSION_KINDS.has(kind)) {
     const raw =
       params.toolCall.rawInput && typeof params.toolCall.rawInput === "object"
         ? (params.toolCall.rawInput as Record<string, unknown>)
@@ -158,8 +220,13 @@ export function evaluateProjectPermissionRules(
       (raw && typeof raw.CommandLine === "string" ? raw.CommandLine : undefined) ??
       (raw && typeof raw.command === "string" ? raw.command : undefined);
     if (cmd) {
+      // Split on shell punctuation too: `cat .env; echo ok`, `cat<.env` and `(cat .env)`
+      // all hide the path from a whitespace-only split. A flag's value is kept
+      // (`-f.env`, `--file=.env`); the flag name itself is not a path.
       const tokens = cmd
-        .split(/\s+/)
+        .split(/[\s;|&<>()"'`]+/)
+        .flatMap((t) => (t.includes("=") ? [t, t.slice(t.indexOf("=") + 1)] : [t]))
+        .map((t) => (/^-[A-Za-z]/.test(t) ? t.replace(/^-+[A-Za-z]*/, "") : t))
         .map((t) => t.replace(/^['"]|['"]$/g, ""))
         .filter((t) => t.length > 0 && !t.startsWith("-"));
       for (const token of tokens) {

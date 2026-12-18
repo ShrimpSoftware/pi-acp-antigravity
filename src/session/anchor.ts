@@ -204,6 +204,26 @@ export function findLatestAnchorFromEntries(entries: readonly unknown[]): Sessio
   return undefined;
 }
 
+/**
+ * Highest turn already recorded for an ACP session. A fresh coordinator starts counting
+ * at zero, so a resumed or restarted worker would re-mint `agy:<id>/1.1`; duplicate
+ * response ids make a `/tree` rewind indistinguishable from the original transcript.
+ */
+export function highestTurnForAcpSession(
+  messages: readonly Message[],
+  acpSessionId: string,
+): number {
+  let highest = 0;
+  for (const msg of messages) {
+    if (msg?.role !== "assistant" || !msg.responseId) continue;
+    const parsed = parseResponseId(msg.responseId);
+    if (parsed?.acpSessionId === acpSessionId && parsed.turn > highest) {
+      highest = parsed.turn;
+    }
+  }
+  return highest;
+}
+
 export function findLatestAcpSessionIdFromMessages(messages: readonly Message[]): string | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];

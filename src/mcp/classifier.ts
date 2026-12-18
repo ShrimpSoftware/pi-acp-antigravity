@@ -182,15 +182,19 @@ export function classifyHybridTools(
     // Never reflect mirror tools back into Antigravity
     if (MIRROR_TOOL_NAME_SET.has(tool.name)) continue;
 
+    // The denylist is checked first in every mode: an allowlist narrows what may be
+    // bridged, it never re-admits a tool the user excluded.
+    if (extraExclude.has(tool.name)) {
+      excludedNative.push(tool.name);
+      continue;
+    }
+
     if (includeOnly) {
       if (!includeOnly.has(tool.name)) {
         excludedNative.push(tool.name);
         continue;
       }
-    } else if (
-      (mode !== "pi" && DEFAULT_NATIVE_EXCLUDED_TOOLS.has(tool.name)) ||
-      extraExclude.has(tool.name)
-    ) {
+    } else if (mode !== "pi" && DEFAULT_NATIVE_EXCLUDED_TOOLS.has(tool.name)) {
       excludedNative.push(tool.name);
       continue;
     }

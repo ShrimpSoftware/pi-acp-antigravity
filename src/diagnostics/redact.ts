@@ -10,7 +10,13 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: "[REDACTED_GH_TOKEN]" },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, replacement: "[REDACTED_GH_TOKEN]" },
   // JWTs (three base64url segments)
-  { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: "[REDACTED_JWT]" },
+  // Lookarounds, not \b: with \b a long run of "-eyJ" makes the engine retry every
+  // position quadratically (128 KiB measured at ~1s with the event loop blocked).
+  {
+    pattern:
+      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED_JWT]",
+  },
   // Generic secret assignments like token=..., api_key: "...", password=...
   {
     pattern: /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret|authorization)\s*([:=]\s*["']?)([^\s"',;}{]{8,})/gi,
@@ -34,16 +40,35 @@ export function redactSecrets(input: string): string {
   return out;
 }
 
-export function sanitizeText(input: string, maxChars?: number): string {
-  const cleaned = redactSecrets(stripControlChars(input));
+/**
+ * `maxChars` is applied to the input as well: redaction is a full scan, so letting an
+ * unbounded frame through means scanning megabytes before the result is trimmed anyway.
+ */
+export function sanitizeText(input: unknown, maxChars?: number): string {
+  const text = asText(input);
+  const bounded =
+    maxChars !== undefined && text.length > maxChars * 4 ? text.slice(0, maxChars * 4) : text;
+  const cleaned = redactSecrets(stripControlChars(bounded));
   if (maxChars !== undefined && cleaned.length > maxChars) {
     return `${cleaned.slice(0, Math.max(0, maxChars - 3))}...`;
   }
   return cleaned;
 }
 
-export function sanitizeOneLine(input: string, maxChars = 160): string {
-  return sanitizeText(input.replace(/\s+/g, " ").trim(), maxChars);
+/** Frames from the agent are untrusted data, so every sanitizer entry point is total. */
+function asText(input: unknown): string {
+  if (typeof input === "string") return input;
+  if (input === undefined || input === null) return "";
+  if (typeof input === "number" || typeof input === "boolean") return String(input);
+  try {
+    return JSON.stringify(input) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function sanitizeOneLine(input: unknown, maxChars = 160): string {
+  return sanitizeText(asText(input).replace(/\s+/g, " ").trim(), maxChars);
 }
 
 export function truncateUtf8(

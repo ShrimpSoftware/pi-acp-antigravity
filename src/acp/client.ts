@@ -260,7 +260,16 @@ export class AcpClient {
     if ("method" in message) {
       const note = message as JsonRpcNotification;
       if (note.method === "session/update" && note.params && typeof note.params === "object") {
-        this.handlers.onSessionUpdate?.(note.params as AcpSessionNotification);
+        // A frame whose shape we did not expect must not escape into the stream reader:
+        // an uncaught throw here kills the host process and wedges the transport.
+        try {
+          this.handlers.onSessionUpdate?.(note.params as AcpSessionNotification);
+        } catch (err) {
+          this.logger?.warn(
+            "acp.session_update_failed",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       } else {
         this.logger?.debug("acp.rx.notify", note.method);
       }

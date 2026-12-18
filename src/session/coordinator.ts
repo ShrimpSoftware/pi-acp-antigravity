@@ -76,6 +76,8 @@ export interface TurnCoordinatorOptions {
   maxMcpResultBytes?: number;
   onUsageUpdate?: (used: number, size?: number) => void;
   onTurnSettled?: (turnNumber: number) => void;
+  /** Highest turn already present in the transcript for this ACP session. */
+  initialTurnNumber?: number;
 }
 
 function mapToolResultToMcp(
@@ -130,7 +132,7 @@ export class TurnCoordinator {
   private watchdog?: PromptWatchdog;
   private turnActive = false;
   private turnEpoch?: number;
-  private turnNumber = 0;
+  private turnNumber: number;
   private sliceNumber = 0;
   private contextUsed = 0;
   private aborted = false;
@@ -142,6 +144,7 @@ export class TurnCoordinator {
   constructor(private readonly options: TurnCoordinatorOptions) {
     this.maxMcpResultBytes = options.maxMcpResultBytes ?? 128 * 1024;
     this.acpSessionId = options.acpSessionId;
+    this.turnNumber = options.initialTurnNumber ?? 0;
   }
 
   /**
@@ -396,6 +399,19 @@ export class TurnCoordinator {
           const entry = this.parkedMcp.get(invocation.callId);
           if (entry) {
             this.parkedMcp.delete(invocation.callId);
+            // The call was answered without running: if Pi has not picked it up yet,
+            // drop it. Executing it later writes a result nobody is waiting for, which
+            // can undo work Antigravity did after giving up on us.
+            const queued = this.outbox.findIndex(
+              (item) => item.kind === "tool_call" && item.id === invocation.callId,
+            );
+            if (queued !== -1) {
+              this.outbox.splice(queued, 1);
+              this.options.logger?.warn(
+                "mcp.detached_call_dropped",
+                `Dropped queued Pi tool ${invocation.piName}: its MCP request was already answered`,
+              );
+            }
             entry.resolve({
               content: [{ type: "text", text: "MCP request connection closed before tool finished." }],
               isError: true,
@@ -503,6 +519,7 @@ export class TurnCoordinator {
     this.rejectAllParkedMcp(reason);
     this.cancelAllPendingInteractions();
     this.options.mirrorRegistry.settleAllOpen("failed", reason);
+    this.options.tasksWidget?.settleOpenTasks("failed");
 
     if (this.turnEpoch !== undefined && this.options.mcpServer) {
       this.options.mcpServer.endTurnEpoch(this.turnEpoch);
@@ -533,6 +550,9 @@ export class TurnCoordinator {
       // must never touch the live turn's writer or turn state.
       if (epoch !== this.promptEpoch) return;
       if (this.aborted || this.steeringInFlight) return;
+      // The watchdog (or the quota guard) may already have cancelled and settled this
+      // turn; agy then answers the cancel, and settling twice poisons the next turn.
+      if (!this.turnActive) return;
 
       // Flush any trailing safe text buffered in the 429 guard
       const trailing = this.retryGuard.flush();
@@ -544,6 +564,7 @@ export class TurnCoordinator {
 
       // Settle any native mirror tools that never got an explicit terminal status frame
       this.options.mirrorRegistry.settleAllOpen("completed");
+      this.options.tasksWidget?.settleOpenTasks("completed");
 
       const usage = result._meta?.antigravity?.turnUsage ?? result.usage;
       const reason: "stop" | "length" =
@@ -558,6 +579,7 @@ export class TurnCoordinator {
     } catch (err) {
       if (epoch !== this.promptEpoch) return;
       if (this.aborted || this.steeringInFlight) return;
+      if (!this.turnActive) return;
       const error = err instanceof Error ? err : new Error(String(err));
       const isAbort = error instanceof BridgeError && error.code === "aborted";
       this.finishTurnWithError(error, isAbort);
@@ -575,6 +597,7 @@ export class TurnCoordinator {
     this.rejectAllParkedMcp("Superseded by user steering input");
     this.cancelAllPendingInteractions();
     this.options.mirrorRegistry.settleAllOpen("failed", "Superseded by user steering");
+    this.options.tasksWidget?.settleOpenTasks("failed");
     this.options.client.cancel({ sessionId: this.acpSessionId });
 
     // Wait briefly for the cancelled prompt promise to settle before issuing the steering prompt
@@ -638,6 +661,7 @@ export class TurnCoordinator {
     this.rejectAllParkedMcp(error.message);
     this.cancelAllPendingInteractions();
     this.options.mirrorRegistry.settleAllOpen("failed", error.message);
+    this.options.tasksWidget?.settleOpenTasks("failed");
     if (this.turnEpoch !== undefined && this.options.mcpServer) {
       this.options.mcpServer.endTurnEpoch(this.turnEpoch);
       this.turnEpoch = undefined;

@@ -292,6 +292,30 @@ export async function runDoctorReport(
     lines.push("[INFO] Hybrid loopback MCP: disabled via config");
   }
 
+  // 3b. What Antigravity is actually offered. A `pi` mode session with nothing bridged
+  // is the signature of Pi's toolset not reaching the bridge, which looks from the
+  // outside like the tool policy and omo's directives being ignored.
+  const catalog = manager.getActiveBinding()?.lastCatalog;
+  const policy = manager.config.toolPolicyPrompt ? "on" : "off";
+  if (!catalog) {
+    lines.push(
+      `[INFO] Tools: mode=${manager.config.toolMode}, policy=${policy} (no active session yet; counts appear after the first turn)`,
+    );
+  } else if (manager.config.toolMode !== "native" && catalog.bridged.length === 0) {
+    lines.push(
+      `[WARN] Tools: mode=${manager.config.toolMode}, policy=${policy}, but 0 Pi tools were bridged. Antigravity is running on its own tools only, and no tool policy was sent.`,
+    );
+  } else {
+    lines.push(
+      `[OK] Tools: mode=${manager.config.toolMode}, policy=${policy}, bridged=${catalog.bridged.length}, left native=${catalog.excludedNative.length}`,
+    );
+  }
+  lines.push(
+    `[INFO] Standing context blocks: ${
+      manager.config.contextBlocks.length > 0 ? manager.config.contextBlocks.join(", ") : "(disabled)"
+    }`,
+  );
+
   // 4. Quota check
   try {
     const snap = await manager.quota.get({ force: true });
