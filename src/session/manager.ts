@@ -21,8 +21,18 @@ import {
 } from "../catalog/models.js";
 import { QuotaCache } from "../catalog/quota.js";
 import type { BridgeLogger } from "../diagnostics/logger.js";
-import { classifyHybridTools, type ClassifiedBridgeCatalog } from "../mcp/classifier.js";
+import {
+  buildToolPolicyAppend,
+  classifyHybridTools,
+  PI_MODE_MCP_INSTRUCTIONS,
+  type ClassifiedBridgeCatalog,
+} from "../mcp/classifier.js";
 import { HybridMcpServer } from "../mcp/server.js";
+import {
+  extractSystemContextBlocks,
+  fingerprintContextBlocks,
+  formatContextBlocks,
+} from "../stream/context-blocks.js";
 import { extractContextTail, mergeUserMessagesToAcpBlocks } from "../stream/prompt-blocks.js";
 import { PiEventWriter } from "../stream/writer.js";
 import { MirrorRegistry } from "../tools/mirror-registry.js";
@@ -39,6 +49,10 @@ import {
   findLatestAcpSessionIdFromMessages,
   fingerprintMessages,
 } from "./anchor.js";
+import {
+  delegateAuxiliaryStream,
+  type CompactionModelRegistry,
+} from "./compaction.js";
 import { TurnCoordinator } from "./coordinator.js";
 import { evaluateStreamPolicy, type StreamKind } from "./policy.js";
 
@@ -69,6 +83,8 @@ export interface SessionBinding {
   thoughtLevel?: string;
   mode: AgyExecutionMode;
   mcpFingerprint: string;
+  /** Fingerprint of the standing context blocks already delivered to this ACP session. */
+  contextFingerprint?: string;
   lastActiveAt: number;
   anchor?: SessionAnchor;
   lastCatalog?: ClassifiedBridgeCatalog;
@@ -83,6 +99,7 @@ export interface BridgeSessionManagerOptions {
   onAnchorUpdate?: (anchor: SessionAnchor) => void;
   getPersistedAnchor?: () => SessionAnchor | undefined | Promise<SessionAnchor | undefined>;
   getWorkingDirectory?: () => string;
+  getModelRegistry?: () => CompactionModelRegistry | undefined;
 }
 
 function defaultTransportFactory(options: {
@@ -317,6 +334,7 @@ export class BridgeSessionManager {
       ...(source.anchor?.lastResponseId ? { lastResponseId: source.anchor.lastResponseId } : {}),
       lastMessageFingerprint: source.anchor?.lastMessageFingerprint ?? "",
       mcpFingerprint: source.mcpFingerprint,
+      ...(source.contextFingerprint ? { contextFingerprint: source.contextFingerprint } : {}),
       updatedAt: Date.now(),
     };
 
@@ -347,8 +365,32 @@ export class BridgeSessionManager {
 
     const policy = evaluateStreamPolicy(options);
     if (!policy.allowed) {
+      const ref = this.activeConfig.compactionModel;
+      const delegated = delegateAuxiliaryStream(
+        this.options.getModelRegistry?.(),
+        ref,
+        context,
+        options?.signal,
+      );
+      if (delegated.ok) {
+        this.options.logger.info(
+          "stream.auxiliary_delegated",
+          `Auxiliary request answered by ${delegated.ref} instead of Antigravity (${policy.reason})`,
+        );
+        return delegated.stream;
+      }
       queueMicrotask(() => {
-        writer.fail(policy.error!, false);
+        writer.fail(
+          new BridgeError(
+            "auxiliary_not_supported",
+            `${policy.error!.message} No summary model answered it: ${delegated.reason} Run /agy setup or /agy set compactionModel <provider/modelId>.`,
+            {
+              retryable: false,
+              details: { ...policy.error!.details, compactionModel: ref },
+            },
+          ),
+          false,
+        );
       });
       return writer.stream;
     }
@@ -448,12 +490,14 @@ export class BridgeSessionManager {
 
     // 3. Classify Pi tools for Hybrid (`1A`) MCP bridging
     const piTools = extractPiTools(context);
-    const classified = this.activeConfig.hybridMcp
-      ? classifyHybridTools(piTools, {
-          extraExclude: this.activeConfig.mcpExcludeTools,
-          includeOnly: this.activeConfig.mcpIncludeOnlyTools,
-        })
-      : { bridged: [], excludedNative: [], omissions: [], fingerprint: "disabled" };
+    const classified =
+      this.activeConfig.toolMode === "native"
+        ? { bridged: [], excludedNative: [], omissions: [], fingerprint: "disabled" }
+        : classifyHybridTools(piTools, {
+            mode: this.activeConfig.toolMode,
+            extraExclude: this.activeConfig.mcpExcludeTools,
+            includeOnly: this.activeConfig.mcpIncludeOnlyTools,
+          });
 
     // 4. Divergence check against persisted or in-memory anchor
     const persistedAnchor = existing?.anchor ?? (await this.options.getPersistedAnchor?.());
@@ -488,14 +532,72 @@ export class BridgeSessionManager {
     binding.lastActiveAt = Date.now();
     binding.lastCatalog = classified;
 
+    if (
+      binding.contextFingerprint === undefined &&
+      persistedAnchor?.contextFingerprint &&
+      persistedAnchor.acpSessionId === binding.acpSessionId
+    ) {
+      binding.contextFingerprint = persistedAnchor.contextFingerprint;
+    }
+
     // 6. Sync model, thinking level, and mode if changed
     await this.syncBindingConfigIfNeeded(binding, model.id, desiredThought, this.currentMode, signal);
 
     // 7. Start the ACP turn with ONLY the new user message blocks (text + images, zero replay!)
     const promptBlocks = mergeUserMessagesToAcpBlocks(tail.trailingUsers);
 
+    const standingContext = this.pendingStandingContext(binding, context);
+    if (standingContext) {
+      promptBlocks.unshift({ type: "text", text: standingContext.text });
+      binding.contextFingerprint = standingContext.fingerprint;
+      this.options.logger.info(
+        "turn.context_blocks",
+        `Delivered standing context (${standingContext.names.join(", ")}) to the ACP session`,
+        { sessionKey, chars: standingContext.text.length },
+      );
+    }
+
+    // Content-free shape of what the turn forwards, so a "my directive never arrived"
+    // report can be traced to the tail rather than guessed at. Extension messages
+    // (omo's `ulw` directive, steering reminders) reach Pi's provider already
+    // converted to `user`, so they are counted here.
+    this.options.logger.debug("turn.prompt_tail", "Forwarding new user content to Antigravity", {
+      sessionKey,
+      trailingUsers: tail.trailingUsers.length,
+      toolResults: tail.toolResults.length,
+      blocks: promptBlocks.length,
+      textChars: promptBlocks.reduce(
+        (sum, block) => sum + (block.type === "text" ? block.text.length : 0),
+        0,
+      ),
+    });
+
     binding.coordinator.startTurn(writer, promptBlocks, signal);
     this.commitAnchorOnSliceFinish(binding, writer, [...context.messages]);
+  }
+
+  /**
+   * Standing harness context (persona, agreements, memory, skills) is delivered as user
+   * content once per ACP session, and again only when it changes - Antigravity keeps it
+   * in its own server-side history, so re-sending every turn would waste the window.
+   */
+  private pendingStandingContext(
+    binding: SessionBinding,
+    context: Context,
+  ): { text: string; fingerprint: string; names: string[] } | undefined {
+    const names = this.activeConfig.contextBlocks;
+    if (names.length === 0) return undefined;
+
+    const blocks = extractSystemContextBlocks(context.systemPrompt, names);
+    if (blocks.length === 0) return undefined;
+
+    const fingerprint = fingerprintContextBlocks(blocks);
+    if (fingerprint === binding.contextFingerprint) return undefined;
+
+    const text = formatContextBlocks(blocks);
+    if (!text) return undefined;
+
+    return { text, fingerprint, names: blocks.map((block) => block.name) };
   }
 
   private commitAnchorOnSliceFinish(
@@ -517,6 +619,7 @@ export class BridgeSessionManager {
         ...(finalMsg.responseId ? { lastResponseId: finalMsg.responseId } : {}),
         lastMessageFingerprint: fingerprintMessages(committedMessages),
         mcpFingerprint: binding.mcpFingerprint,
+        ...(binding.contextFingerprint ? { contextFingerprint: binding.contextFingerprint } : {}),
         updatedAt: Date.now(),
       };
       binding.anchor = anchor;
@@ -551,11 +654,14 @@ export class BridgeSessionManager {
     let mcpServer: HybridMcpServer | undefined;
     let coordinatorRef: TurnCoordinator | undefined;
 
-    if (this.activeConfig.hybridMcp) {
+    if (this.activeConfig.toolMode !== "native") {
       mcpServer = new HybridMcpServer({
         preDetachMs: this.activeConfig.mcpPreDetachMs,
         progressIntervalMs: this.activeConfig.mcpProgressIntervalMs,
         logger: this.options.logger,
+        ...(this.activeConfig.toolMode === "pi"
+          ? { instructions: PI_MODE_MCP_INSTRUCTIONS }
+          : {}),
         onToolCall: (invocation) => {
           if (!coordinatorRef) {
             return Promise.resolve({
@@ -614,6 +720,20 @@ export class BridgeSessionManager {
       const mcpServers = mcpServer ? [mcpServer.toAcpServerConfig()] : [];
       let sessionState: AcpSessionStateResult;
 
+      const policyAppend = this.activeConfig.toolPolicyPrompt
+        ? buildToolPolicyAppend(params.classified.bridged, this.activeConfig.toolMode)
+        : undefined;
+      const sessionMeta = policyAppend
+        ? { _meta: { antigravity: { systemPrompt: { append: policyAppend } } } }
+        : {};
+      if (policyAppend) {
+        this.options.logger.debug(
+          "acp.tool_policy",
+          "Sending the bridged-tool policy as a supported prompt extension",
+          { chars: policyAppend.length, tools: params.classified.bridged.length },
+        );
+      }
+
       if (params.resumeSessionId) {
         try {
           sessionState = await transport.client.sessionResume(
@@ -627,13 +747,13 @@ export class BridgeSessionManager {
             { error: err instanceof Error ? err.message : String(err) },
           );
           sessionState = await transport.client.sessionNew(
-            { cwd: params.cwd, mcpServers },
+            { cwd: params.cwd, mcpServers, ...sessionMeta },
             params.signal,
           );
         }
       } else {
         sessionState = await transport.client.sessionNew(
-          { cwd: params.cwd, mcpServers },
+          { cwd: params.cwd, mcpServers, ...sessionMeta },
           params.signal,
         );
       }

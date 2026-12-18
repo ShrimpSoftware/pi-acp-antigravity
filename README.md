@@ -14,14 +14,16 @@ By [shrimp.software](https://shrimp.software)
   Native Antigravity reads, edits, shell runs, searches, and subagents surface as real, typed Pi tool cards (`agy_read`, `agy_edit`, `agy_write`, `agy_bash`, `agy_search`, `agy_subagent`, `agy_mcp`, `agy_tool`, `agy_permission`, `agy_question`) complete with Pi's `renderDiff`, syntax-highlighted `highlightCode`, line ranges, and structured `details.diff` payloads for RPC UIs.
 - **Zero Thinking-Stream Pollution**
   Only genuine model reasoning deltas (`agent_thought_chunk`) ever touch Pi's thinking stream. Tool activity and plans stay in structured tool calls and widgets — never dumped as prose into thinking blocks, eliminating repetition-detector false positives.
-- **Hybrid `1A` Loopback MCP (`127.0.0.1:0/mcp`)**
-  Antigravity uses its fast built-in tools for files, edits, shell, search, and subagents while Pi automatically bridges your non-overlapping Pi extension tools (`todo`, `memory`, `eval`, custom MCP tools, etc.) over a per-session loopback Streamable HTTP MCP server with 256-bit `timingSafeEqual` Bearer auth, loopback `Host` checks, boundary JSON Schema self-healing, SSE `notifications/progress` keepalive, and a 165s pre-detach guard ahead of Antigravity's 180s MCP deadline.
+- **Pi-Native Tooling by Default (`toolMode: "pi"`)**
+  Your Pi tools run your work. Reads, writes, edits, shell commands, searches, subagents, and every extension tool (`todo`, `memory`, `eval`, custom MCP tools, ...) are offered to Antigravity over a per-session loopback Streamable HTTP MCP server and execute inside your Pi session — your permission rules, your diffs, your subagent models. Verified live: asked to read a file, Antigravity called `pi_read` and Pi executed it. Antigravity still runs its own agent loop and keeps its built-in tools as a fallback. Hardened with 256-bit `timingSafeEqual` Bearer auth, loopback `Host` checks, boundary JSON Schema self-healing, SSE `notifications/progress` keepalive, and a 165s pre-detach guard ahead of Antigravity's 180s MCP deadline. Switch with [`toolMode`](#tool-modes) (`pi`, `hybrid`, `native`).
 - **Rock-Solid Parallel & Mixed Turns**
   A single-owner Buffered FIFO Outbox preserves concurrent native tools, parallel bridged Pi MCP calls, and mixed native + MCP turns across Pi slice boundaries — zero dropped sibling calls, zero deadlocks.
 - **Strict ToS & 1x Quota Compliance**
-  Spawns only the unmodified official `agy` CLI (`agy acp --process-per-session`). Never touches or stores OAuth tokens, never rotates accounts, never passes `--agent` (avoiding ~4x custom-agent quota burn), never sends `systemPrompt.append` or `excludeDefaultComponents`, and never replays conversation history.
+  Spawns only the unmodified official `agy` CLI (`agy acp --process-per-session`). Never touches or stores OAuth tokens, never rotates or pools accounts, never modifies or bypasses the Antigravity runtime, and never uses it as a raw model proxy: Antigravity runs its own agent loop and decides every tool call. Pi's conversation history and system prompt are never replayed. Tool guidance rides on `_meta.antigravity.systemPrompt.append`, the CLI's own prompt extension, which the [Antigravity Additional Terms](https://antigravity.google/terms) permit as a "supported prompt extension" alongside MCP servers, skills, rules and hooks. `--agent` and `excludeDefaultComponents` are still avoided - permitted, but `--agent` costs ~4x quota and stripping default components is not needed.
+- **Your omo Context Comes Along**
+  Antigravity runs its own harness, so Pi's system prompt is never replayed to it (ToS) — which used to mean your persona, standing agreements, memory projections and skill list simply never reached the model. The bridge now lifts those delimited blocks out of Pi's prompt and delivers them as ordinary user content once per ACP session, re-sent only when they change. Verified live: an agreement saying "begin every reply with OMO-CTX-OK" was obeyed. Pi's base prompt and tool documentation are never included. Tune with [`contextBlocks`](#standing-context-memory-agreements-skills).
 - **Compaction That Works**
-  Antigravity must not serve stateless summary requests, so Pi's compaction summary is written by a separate non-Antigravity model you choose once (`/agy setup`). Nothing is replayed to Antigravity, and without a usable summary model compaction is skipped rather than silently dropping history.
+  Antigravity must not serve stateless summary requests, so every summary request is answered by a separate non-Antigravity model you choose once (`/agy setup`) — through that model's *own* provider, so subscription logins (Claude Code OAuth, opencode console, ...) work and no API key is forced. Nothing is replayed to Antigravity, compaction for every other provider is left untouched, and without a usable summary model compaction is skipped rather than silently dropping history.
 - **Full Native Session Lifecycle**
   Warm per-session workers, native `session/resume`, native `session/fork` with automatic post-fork `model`/`thought_level`/`mode` re-sync, mid-turn live steering, strict history divergence refusal, 429 retry-spam kill switch, live quota status (`AGY 5h:XX% wk:XX%`), and interactive TUI permission prompts and fail-closed headless RPC permission handling (`auto` mode approves instead, after project deny rules).
 - **Zero Runtime Dependencies**
@@ -81,7 +83,7 @@ Every setting can be inspected, changed, persisted (globally or per-project), an
 | --- | --- |
 | `/agy status` | Active mode, account tier, warm worker sessions, and bridged MCP tool count |
 | `/agy config` | Interactive option picker in TUI (or full config list in headless RPC) |
-| `/agy config list` | List all 20 options with current values, overrides, and restart hints |
+| `/agy config list` | List all 23 options with current values, overrides, and restart hints |
 | `/agy set <key> <value> [--project]` | Set and persist any option globally (`~/.pi/agent/antigravity-bridge.json`) or per-project (`.pi/antigravity-bridge.json`); accepts camelCase or kebab-case keys |
 | `/agy get <key>` | Inspect current value, default, type/range, env var, and description for an option |
 | `/agy reset <key\|all> [--project]` | Reset one option or all options in scope back to defaults |
@@ -105,7 +107,10 @@ Precedence: **Environment variables (`PI_AGY_*`) > `.pi/antigravity-bridge.json`
 | --- | --- | --- | --- |
 | `mode` | `PI_AGY_MODE` | `"auto"` | ACP execution mode (`default`, `accept-edits`, `auto`, `plan`); in `auto` the bridge also approves permission requests Antigravity still raises, after project deny rules |
 | `headlessPermissionPolicy` | `PI_AGY_HEADLESS_PERMISSION` | `"fail-closed"` | Headless RPC permission policy (`fail-closed` or `allow-safe`) |
-| `hybridMcp` | `PI_AGY_HYBRID_MCP` | `true` | Enable Hybrid `1A` loopback MCP bridging for non-coding Pi tools |
+| `toolMode` | `PI_AGY_TOOL_MODE` | `"pi"` | Which tools Antigravity is offered: `pi` (Pi's own file/shell/search/subagent tools too, marked preferred), `hybrid` (only Pi extension tools), `native` (no MCP bridge). See [Tool Modes](#tool-modes) |
+| `hybridMcp` | `PI_AGY_HYBRID_MCP` | `true` | **Deprecated** alias for `toolMode`: `false` means `native`, `true` means `hybrid`. Set `toolMode` instead |
+| `toolPolicyPrompt` | `PI_AGY_TOOL_POLICY_PROMPT` | `true` | Tell Antigravity which bridged tool answers which action, via the CLI's supported `systemPrompt.append` prompt extension |
+| `contextBlocks` | `PI_AGY_CONTEXT_BLOCKS` | `senpi-memory, self, agreements, memory, available_skills` | System-prompt blocks re-sent as user content once per ACP session (comma-separated, or `none` to disable). See [Standing Context](#standing-context-memory-agreements-skills) |
 | `mcpExcludeTools` | `PI_AGY_MCP_EXCLUDE` | `[]` | Extra Pi tool names excluded from Hybrid MCP (comma-separated, or `none`) |
 | `mcpIncludeOnlyTools` | `PI_AGY_MCP_INCLUDE_ONLY` | `[]` | Optional allowlist of Pi tool names bridged via Hybrid MCP |
 | `agyBin` | `PI_AGY_BIN` | `"agy"` | Path or binary name for official Antigravity CLI |
@@ -136,16 +141,59 @@ Example commands:
 
 > **Security note:** Security-sensitive options (`agyBin`, `additionalDirs`, `logDir`, `headlessPermissionPolicy`, `mode`, and `compactionModel`) are **global-only** and are intentionally ignored if present in a repository's `.pi/antigravity-bridge.json`, preventing untrusted cloned repositories from executing arbitrary binaries, expanding filesystem access, weakening permission defaults, or redirecting your conversation to another model provider.
 
+## Standing Context (memory, agreements, skills)
+
+Antigravity runs its own agent harness, and this bridge never replays Pi's system prompt to it. That keeps it ToS-compliant and on the 1x quota path, but it also means everything omo adds to Pi's system prompt — your persona, standing agreements, memory projections, the skill list — would never reach the model.
+
+So the bridge lifts those blocks back out and sends them through the one channel Antigravity does accept: ordinary user content.
+
+- **What is sent:** only the blocks named in `contextBlocks`, matched as `<name> ... </name>` or as a `<!-- name:<id>:begin --> ... <!-- name:<id>:end -->` region (senpi wraps its memory projection that way). A block already contained in a wider one is sent once.
+- **What is never sent:** Pi's base system prompt and its tool documentation, which describes tools Antigravity does not have. The ToS invariant is unchanged: no system prompt, no history replay.
+- **When:** on the first prompt of an ACP session, wrapped in a `<pi-context>` block that tells the model these are standing instructions. It is re-sent only when the content changes; Antigravity keeps it in its own server-side history, and the fingerprint rides along on the session anchor so a resume or fork does not repeat it.
+- **Tuning:** add your own block names with `/agy set contextBlocks a,b,c`, or disable the whole feature with `/agy set contextBlocks none`. Per-turn injections (omo's `ulw` directive, steering reminders) are unaffected — they already arrive as user messages.
+
+## Tool Modes
+
+Antigravity always runs its own agent loop and decides every tool call. `toolMode` only changes **which tools it is offered**; nothing is ever removed from its harness, so it can always fall back to its built-ins.
+
+| `toolMode` | What Antigravity is offered | What you get |
+| --- | --- | --- |
+| `pi` *(default)* | All of Pi's active tools, including `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls` and subagents, plus its own built-ins | Work runs in your Pi session: your `.pi/permission-mode.json` rules, Pi's diffs and renderers, your configured subagent models, and a consistent transcript |
+| `hybrid` | Only Pi's extension tools (`todo`, `memory`, `eval`, custom MCP tools); files, shell, search and subagents stay native | Antigravity's fast built-in file and shell path, with your extension tools still reachable |
+| `native` | Nothing; no MCP server is started | Plain Antigravity behaviour, mirrored into Pi as `agy_*` tool cards |
+
+### How `pi` mode actually routes the work
+
+Antigravity invokes MCP tools through its own `call_mcp_tool(ServerName, ToolName)` wrapper, so the bridge tells it, per action, which bridged tool to use. That instruction travels on `_meta.antigravity.systemPrompt.append` ([`toolPolicyPrompt`](#configuration)) — the CLI's own prompt extension, which the [Antigravity Additional Terms](https://antigravity.google/terms) list among the permitted "supported customization and extension mechanisms". The same preference is repeated in the MCP server's `initialize.instructions`.
+
+This is what makes the difference. Measured against `agy` 1.5.32 / `gemini-4-carbon`, asked to read a file:
+
+| Steering | Result |
+| --- | --- |
+| Tool descriptions + `initialize.instructions` only | Used its built-in reader |
+| ACP `clientCapabilities.fs` + `terminal` | Ignored — advertising all three produced **zero** `fs/*` requests |
+| `--ide-mcp-port` (its "host IDE tools" channel) | Connects and lists tools, then never calls one |
+| **`systemPrompt.append` tool policy** | **Called `pi_read`; Pi executed it and returned the answer** |
+
+It remains guidance rather than enforcement — Antigravity keeps its own tools and may still pick one, in which case the call renders as an `agy_*` card with Pi's diffs. Set `/agy set toolPolicyPrompt false` to send no policy at all.
+
+**Permissions:** a `call_mcp_tool` invocation raises an Antigravity permission request first. In the default `mode: auto` the bridge approves it after your project deny rules; in other modes you answer it in Pi's UI.
+
+**Long-running commands:** a bridged Pi tool call is pre-detached after `mcpPreDetachMs` (165s) to stay ahead of Antigravity's hard 180s MCP deadline, so `pi_bash` is wrong for builds and full test suites. Its description tells Antigravity to use its own background shell for those. Raise the window with `/agy set mcpPreDetachMs <ms>` (max 175000).
+
+Narrow any mode further with `mcpExcludeTools`, or pin an exact set with `mcpIncludeOnlyTools`. Changing `toolMode` needs `/agy restart` to apply to warm workers.
+
 ## Compaction
 
 Pi compacts long sessions by asking a model to summarize older turns. Antigravity must not serve that kind of stateless request (it would break its ToS), so while an Antigravity model is active the bridge hands compaction to a model you choose:
 
 - **One-time setup:** `/agy setup`, `/agy compaction` (browse the full model list with context sizes), or `/agy set compactionModel <provider>/<modelId>` (env: `PI_AGY_COMPACTION_MODEL`). The model must already be configured in Pi with working credentials and cannot be an Antigravity model. `/agy doctor` reports its status.
 - **No model chosen yet:** the first compaction in an interactive UI asks you to pick one, saves it, and continues. Without a UI (headless RPC), compaction is cancelled with a clear message and your history is untouched.
+- **How the summary is written:** the request goes to your chosen model through its own Pi provider with request-time authentication, so subscription-backed logins work exactly as they do elsewhere in Pi and no API-key route is forced. This also covers the summary paths that never announce themselves (branch summaries, overflow recovery).
 - **If the summary fails:** compaction is cancelled and your context is left unchanged. It never falls back to Antigravity or to a lossy checkpoint.
 - **Session continuity:** after compaction the same Antigravity session continues. Only new user input is sent, and the compacted history is never replayed.
 
-The setting only applies while an Antigravity model is active; with any other model Pi compacts as usual.
+The setting only applies while an Antigravity model is active; with any other model the bridge steps aside entirely and Pi compacts as usual.
 
 ## Project Permission Rules
 
@@ -173,6 +221,9 @@ bun run test:live   # Opt-in live smoke test against local `agy` (PI_AGY_LIVE_TE
 - **Session diverged after `/tree` rewind**: Because Antigravity owns server-side history and this bridge refuses silent history replay, start a new session or use `/fork` from the latest turn. Pi compaction does not trigger this.
 - **Permission request cancelled** (for example an unsandboxed command): outside `auto` mode, a request with no UI to answer it is cancelled under `headlessPermissionPolicy: fail-closed`, and `allow-safe` only approves read-only requests. Answer the prompt in a UI, or switch to `/agy mode auto`, which approves it after your project's deny rules.
 - **Compaction skipped**: No usable non-Antigravity summary model is set. Run `/agy setup`; your history was left unchanged.
+- **A bridged Pi tool was cut off after ~165s**: MCP calls are pre-detached ahead of Antigravity's 180s deadline. Run builds and test suites through Antigravity's own background shell, or raise `mcpPreDetachMs`.
+- **Antigravity used its own tool instead of a Pi one**: the tool policy is guidance, not enforcement, and Antigravity's built-ins are never removed. Check that `toolPolicyPrompt` is `true` and that the tool is actually bridged (`/agy status`); web search and image generation stay native by design. See [Tool Modes](#tool-modes).
+- **My memory, agreements or skills are not being followed**: check `/agy get contextBlocks` and that those blocks exist in Pi's prompt under the names listed. Set `PI_AGY_DEBUG=1` and look for a `turn.context_blocks` entry naming the delivered blocks.
 - **"Tool running, no updates ... (still waiting)"**: Silence while a tool or subagent runs is expected and only reported every `watchdogBusyMs`. The turn is cancelled after 2h of total silence, if the worker exits, or after `watchdogIdleMs` of silence when no tool is running.
 - **Deep diagnostics**: Set `PI_AGY_DEBUG=1` to inspect redacted NDJSON logs in `~/.pi/agent/antigravity-bridge/logs/YYYY-MM-DD.ndjson`.
 

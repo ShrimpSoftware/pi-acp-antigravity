@@ -41,6 +41,50 @@ afterEach(() => {
   }
 });
 
+describe("toolMode resolution", () => {
+  test("defaults to pi so Pi's own tools are offered", () => {
+    const { homeDir, cwd } = makeTempWorkspace();
+    const config = loadConfig({ homeDir, cwd, env: {} });
+    expect(config.toolMode).toBe("pi");
+    expect(config.hybridMcp).toBe(true);
+  });
+
+  test("a legacy hybridMcp setting keeps its old meaning", () => {
+    const { homeDir, cwd } = makeTempWorkspace();
+    const globalPath = resolveConfigFilePath("global", { homeDir, cwd });
+    fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+
+    fs.writeFileSync(globalPath, JSON.stringify({ hybridMcp: true }));
+    expect(loadConfig({ homeDir, cwd, env: {} }).toolMode).toBe("hybrid");
+
+    fs.writeFileSync(globalPath, JSON.stringify({ hybridMcp: false }));
+    const native = loadConfig({ homeDir, cwd, env: {} });
+    expect(native.toolMode).toBe("native");
+    expect(native.hybridMcp).toBe(false);
+  });
+
+  test("an explicit toolMode wins over the legacy alias and keeps hybridMcp consistent", () => {
+    const { homeDir, cwd } = makeTempWorkspace();
+    const globalPath = resolveConfigFilePath("global", { homeDir, cwd });
+    fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+    fs.writeFileSync(globalPath, JSON.stringify({ hybridMcp: false, toolMode: "pi" }));
+
+    const config = loadConfig({ homeDir, cwd, env: {} });
+    expect(config.toolMode).toBe("pi");
+    expect(config.hybridMcp).toBe(true);
+  });
+
+  test("env overrides the config file and ignores an invalid value", () => {
+    const { homeDir, cwd } = makeTempWorkspace();
+    const globalPath = resolveConfigFilePath("global", { homeDir, cwd });
+    fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+    fs.writeFileSync(globalPath, JSON.stringify({ toolMode: "pi" }));
+
+    expect(loadConfig({ homeDir, cwd, env: { PI_AGY_TOOL_MODE: "native" } }).toolMode).toBe("native");
+    expect(loadConfig({ homeDir, cwd, env: { PI_AGY_TOOL_MODE: "nonsense" } }).toolMode).toBe("pi");
+  });
+});
+
 describe("Complete CLI Config Registry & Persistence", () => {
   test("CONFIG_OPTION_SPECS covers 100% of BridgeConfig keys", () => {
     const configKeys = Object.keys(defaultConfig()).sort();
@@ -54,6 +98,15 @@ describe("Complete CLI Config Registry & Persistence", () => {
     expect(rMode.ok).toBe(true);
     if (rMode.ok) expect(rMode.value).toBe("accept-edits");
     expect(parseConfigOptionValue("mode", "invalid").ok).toBe(false);
+
+    // toolMode enum
+    const rToolMode = parseConfigOptionValue("tool-mode", "PI");
+    expect(rToolMode.ok).toBe(true);
+    if (rToolMode.ok) {
+      expect(rToolMode.spec.key).toBe("toolMode");
+      expect(rToolMode.value).toBe("pi");
+    }
+    expect(parseConfigOptionValue("toolMode", "both").ok).toBe(false);
 
     // Kebab-case alias + boolean
     const rHybrid = parseConfigOptionValue("hybrid-mcp", "off");

@@ -50,6 +50,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     logger,
     tasksWidget,
     getWorkingDirectory: () => latestCtx?.cwd ?? process.cwd(),
+    getModelRegistry: () => latestCtx?.modelRegistry,
     getPersistedAnchor: async () => {
       try {
         const sm = latestCtx?.sessionManager as { getBranch?: () => unknown } | undefined;
@@ -247,7 +248,11 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
         }
       }
     }
-    if (!warnedCompactionSetup && ctx.hasUI && !checkCompactionModel(ctx, manager.config.compactionModel).ok) {
+    if (
+      !warnedCompactionSetup &&
+      ctx.hasUI &&
+      !checkCompactionModel(ctx.modelRegistry, manager.config.compactionModel).ok
+    ) {
       warnedCompactionSetup = true;
       try {
         ctx.ui.notify(

@@ -1,22 +1,51 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
-import {
-  compact,
-  type ExtensionContext,
-  type SessionBeforeCompactEvent,
-  type SessionBeforeCompactResult,
+import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
+import type {
+  ExtensionContext,
+  SessionBeforeCompactEvent,
+  SessionBeforeCompactResult,
 } from "@earendil-works/pi-coding-agent";
 import type { BridgeLogger } from "../diagnostics/logger.js";
 import { PROVIDER_ID, type BridgeConfig } from "../types.js";
 
 /**
- * Antigravity must not serve stateless auxiliary requests (ToS), so Pi's compaction
- * summary is written by a separate, user-chosen non-Antigravity model. This module
- * resolves that model, offers a first-run picker, and runs Pi's own `compact()` with it.
+ * Antigravity must not serve stateless auxiliary requests (ToS), so every summary
+ * request Pi makes while an Antigravity model is active is answered by a separate,
+ * user-chosen model (`compactionModel`).
+ *
+ * The hand-off happens at the provider seam (`BridgeSessionManager.stream`) via
+ * `ModelRegistry.streamSimple()`, which authenticates at request time through the
+ * model's *own* provider. Two things make that the only correct seam:
+ *
+ * 1. Subscription-backed models (Claude Code OAuth, opencode console, ...) have no
+ *    plain HTTP API route. Resolving an API key and handing it to Pi's `compact()`
+ *    forces that route and fails with "No API provider registered for api: <api>".
+ * 2. `compact()`'s positional signature differs between upstream Pi and senpi (senpi
+ *    inserts `extraBody`, shifting `streamFn`/`env`), so calling it positionally from
+ *    an extension silently passes arguments into the wrong slots.
+ *
+ * This module therefore never generates a summary itself. It only resolves the model,
+ * offers a first-run picker, and keeps compaction away from a lossy checkpoint.
  */
 
 export type CompactionModelCheck =
   | { ok: true; model: Model<Api> }
   | { ok: false; reason: string };
+
+/**
+ * Structural subset of Pi's `ModelRegistry`. Declared with method syntax so the real
+ * registry stays assignable, and `streamSimple` is optional because senpi exposes a
+ * curated surface that may omit it.
+ */
+export interface CompactionModelRegistry {
+  find(provider: string, modelId: string): Model<Api> | undefined;
+  hasConfiguredAuth(model: Model<Api>): boolean;
+  getAvailable(): Model<Api>[];
+  streamSimple?(
+    model: Model<Api>,
+    context: Context,
+    options?: { signal?: AbortSignal },
+  ): AssistantMessageEventStream;
+}
 
 export function parseModelRef(ref: string): { provider: string; modelId: string } | undefined {
   const slash = ref.indexOf("/");
@@ -25,9 +54,10 @@ export function parseModelRef(ref: string): { provider: string; modelId: string 
 }
 
 export function checkCompactionModel(
-  ctx: Pick<ExtensionContext, "modelRegistry">,
+  registry: CompactionModelRegistry | undefined,
   ref: string,
 ): CompactionModelCheck {
+  if (!registry) return { ok: false, reason: "Pi's model registry is not available to the bridge yet." };
   if (!ref) return { ok: false, reason: "No compaction model is configured." };
   const parsed = parseModelRef(ref);
   if (!parsed) {
@@ -39,12 +69,41 @@ export function checkCompactionModel(
       reason: "Compaction model cannot be an Antigravity model: Antigravity refuses stateless summary requests.",
     };
   }
-  const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+  const model = registry.find(parsed.provider, parsed.modelId);
   if (!model) return { ok: false, reason: `Compaction model "${ref}" was not found in Pi's model registry.` };
-  if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
+  if (!registry.hasConfiguredAuth(model)) {
     return { ok: false, reason: `Compaction model "${ref}" has no credentials configured in Pi.` };
   }
   return { ok: true, model };
+}
+
+export type AuxiliaryDelegation =
+  | { ok: true; stream: AssistantMessageEventStream; ref: string }
+  | { ok: false; reason: string };
+
+/**
+ * Answers one auxiliary (stateless) request with the configured compaction model,
+ * through its own provider and credentials. Covers every path Pi uses for summaries,
+ * including the ones that never emit `session_before_compact` (branch summaries,
+ * overflow recovery, title generation).
+ */
+export function delegateAuxiliaryStream(
+  registry: CompactionModelRegistry | undefined,
+  ref: string,
+  context: Context,
+  signal?: AbortSignal,
+): AuxiliaryDelegation {
+  const check = checkCompactionModel(registry, ref);
+  if (!check.ok) return { ok: false, reason: check.reason };
+  if (typeof registry?.streamSimple !== "function") {
+    return { ok: false, reason: "This Pi host does not expose modelRegistry.streamSimple()." };
+  }
+  try {
+    const stream = registry.streamSimple(check.model, context, signal ? { signal } : undefined);
+    return { ok: true, stream, ref };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export interface CompactionCandidate {
@@ -98,15 +157,6 @@ export interface CompactionHookDeps {
   logger: BridgeLogger;
 }
 
-function withoutNullHeaders(
-  headers: Record<string, string | null> | undefined,
-): Record<string, string> | undefined {
-  if (!headers) return undefined;
-  return Object.fromEntries(
-    Object.entries(headers).filter((entry): entry is [string, string] => entry[1] !== null),
-  );
-}
-
 function report(
   ctx: ExtensionContext,
   deps: CompactionHookDeps,
@@ -123,77 +173,43 @@ function report(
 }
 
 /**
- * `session_before_compact` handler. Only acts while an Antigravity model is active;
- * otherwise Pi compacts with the active model as usual. Never lets compaction fall
- * through to Pi's lossy checkpoint: if no usable summary model exists it cancels instead.
+ * `session_before_compact` pre-flight. Does nothing unless an Antigravity model is
+ * active, so compaction for every other provider is left exactly as Pi runs it.
+ *
+ * For Antigravity it only checks that a usable summary model exists (offering the
+ * picker once when there is UI) and cancels when there is none, which keeps Pi from
+ * falling through to its lossy deterministic checkpoint. When one exists it steps
+ * aside: Pi runs its normal compaction and the resulting summary request is delegated
+ * by {@link delegateAuxiliaryStream} at the provider seam.
  */
 export async function handleBeforeCompact(
-  event: SessionBeforeCompactEvent,
+  _event: SessionBeforeCompactEvent,
   ctx: ExtensionContext,
   deps: CompactionHookDeps,
 ): Promise<SessionBeforeCompactResult | undefined> {
   if (ctx.model?.provider !== PROVIDER_ID) return undefined;
   try {
-    return await compactWithConfiguredModel(event, ctx, deps);
+    let check = checkCompactionModel(ctx.modelRegistry, deps.getConfig().compactionModel);
+    if (!check.ok && ctx.hasUI) {
+      const picked = await pickCompactionModel(ctx);
+      if (picked) {
+        deps.saveCompactionModel(picked);
+        check = checkCompactionModel(ctx.modelRegistry, picked);
+      }
+    }
+    if (!check.ok) {
+      report(
+        ctx,
+        deps,
+        "warning",
+        `Compaction skipped: ${check.reason} Run /agy setup or /agy set compactionModel <provider/modelId>.`,
+      );
+      return { cancel: true };
+    }
+    return undefined;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     report(ctx, deps, "error", `Compaction failed: ${detail}. Context was left unchanged.`);
-    return { cancel: true };
-  }
-}
-
-async function compactWithConfiguredModel(
-  event: SessionBeforeCompactEvent,
-  ctx: ExtensionContext,
-  deps: CompactionHookDeps,
-): Promise<SessionBeforeCompactResult> {
-  let check = checkCompactionModel(ctx, deps.getConfig().compactionModel);
-  if (!check.ok && ctx.hasUI) {
-    const picked = await pickCompactionModel(ctx);
-    if (picked) {
-      deps.saveCompactionModel(picked);
-      check = checkCompactionModel(ctx, picked);
-    }
-  }
-  if (!check.ok) {
-    report(
-      ctx,
-      deps,
-      "warning",
-      `Compaction skipped: ${check.reason} Run /agy setup or /agy set compactionModel <provider/modelId>.`,
-    );
-    return { cancel: true };
-  }
-
-  const auth = await ctx.modelRegistry.getApiKeyAndHeaders(check.model);
-  if (!auth.ok) {
-    report(ctx, deps, "warning", `Compaction skipped: ${auth.error}`);
-    return { cancel: true };
-  }
-
-  try {
-    const model = auth.baseUrl ? { ...check.model, baseUrl: auth.baseUrl } : check.model;
-    const compaction = await compact(
-      event.preparation,
-      model,
-      auth.apiKey,
-      withoutNullHeaders(auth.headers),
-      event.customInstructions,
-      event.signal,
-      undefined,
-      undefined,
-      auth.env,
-    );
-    return { compaction };
-  } catch (err) {
-    if (event.signal.aborted) return { cancel: true };
-    const detail = err instanceof Error ? err.message : String(err);
-    report(
-      ctx,
-      deps,
-      "error",
-      `Compaction with ${deps.getConfig().compactionModel} failed: ${detail}. Context was left unchanged.`,
-    );
     return { cancel: true };
   }
 }

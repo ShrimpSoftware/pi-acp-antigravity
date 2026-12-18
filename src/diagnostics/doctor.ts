@@ -222,7 +222,7 @@ function extractScopeAndArgs(tokens: readonly string[]): { scope: ConfigScope; a
 }
 
 function compactionDoctorLine(ctx: ExtensionCommandContext, manager: BridgeSessionManager): string {
-  const check = checkCompactionModel(ctx, manager.config.compactionModel);
+  const check = checkCompactionModel(ctx.modelRegistry, manager.config.compactionModel);
   return check.ok
     ? `[OK] Compaction model: ${manager.config.compactionModel}`
     : `[WARN] Compaction model: ${check.reason} Run /agy setup.`;
@@ -261,7 +261,7 @@ export async function runDoctorReport(
   }
 
   // 3. Loopback HTTP MCP self-test
-  if (manager.config.hybridMcp) {
+  if (manager.config.toolMode !== "native") {
     const testServer = new HybridMcpServer({
       preDetachMs: 5_000,
       progressIntervalMs: 1_000,
@@ -452,7 +452,7 @@ export async function handleAgyCommand(
       const current = manager.config.compactionModel;
       const requested = parts[1];
       if (requested) {
-        const check = checkCompactionModel(ctx, requested);
+        const check = checkCompactionModel(ctx.modelRegistry, requested);
         if (!check.ok) {
           notify(check.reason, "error");
           return;
@@ -478,7 +478,7 @@ export async function handleAgyCommand(
     case "setup": {
       notify("Checking Antigravity bridge setup...", "info");
       const report = await runDoctorReport(manager, tasksWidget, ctx.cwd);
-      const compaction = checkCompactionModel(ctx, manager.config.compactionModel);
+      const compaction = checkCompactionModel(ctx.modelRegistry, manager.config.compactionModel);
       notify(`${report}\n${compactionDoctorLine(ctx, manager)}`, compaction.ok ? "info" : "warning");
       if (compaction.ok) return;
       if (!ctx.hasUI) {
@@ -684,7 +684,7 @@ export async function handleAgyCommand(
       const binding = manager.getActiveBinding();
       const lines = [
         `Antigravity Bridge Status`,
-        `  Mode: ${manager.mode} | Hybrid MCP: ${manager.config.hybridMcp ? "on" : "off"} | Headless policy: ${manager.config.headlessPermissionPolicy}`,
+        `  Mode: ${manager.mode} | Tools: ${manager.config.toolMode} | Headless policy: ${manager.config.headlessPermissionPolicy}`,
         `  Tier: ${manager.tier?.name ?? "unknown"} | Debug: ${manager.config.debug ? "on" : "off"}`,
         binding
           ? `  Active session: ${binding.acpSessionId} (model=${binding.modelId}, thought=${binding.thoughtLevel ?? "n/a"}, pid=${binding.transport.process?.pid ?? "mock"}, ctx=${binding.coordinator.lastContextUsed})`

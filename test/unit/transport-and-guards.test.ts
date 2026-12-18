@@ -389,6 +389,45 @@ describe("Hybrid MCP classifier & schema validator", () => {
     expect(classified.fingerprint).toHaveLength(16);
   });
 
+  test("pi mode bridges Pi's own coding tools and marks them preferred without dropping native ones", () => {
+    const mkTool = (name: string): Tool => ({
+      name,
+      description: `Tool ${name}`,
+      parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } as any,
+    });
+
+    const classified = classifyHybridTools(
+      [mkTool("read"), mkTool("bash"), mkTool("task"), mkTool("agy_read"), mkTool("todo")],
+      { mode: "pi" },
+    );
+
+    expect(classified.bridged.map((t) => t.piName)).toEqual(["read", "bash", "task", "todo"]);
+    expect(classified.excludedNative).toEqual([]);
+
+    const byName = new Map(classified.bridged.map((t) => [t.piName, t.description]));
+    expect(byName.get("read")).toStartWith("Tool read\n\n");
+    expect(byName.get("read")).toContain("Preferred in this workspace");
+    expect(byName.get("bash")).toContain("pre-detached after 165s");
+    expect(byName.get("task")).toContain("built-in subagent");
+    expect(byName.get("todo")).toBe("Tool todo");
+  });
+
+  test("pi mode still honors explicit exclusions and allowlists", () => {
+    const mkTool = (name: string): Tool => ({
+      name,
+      description: `Tool ${name}`,
+      parameters: { type: "object", properties: {}, required: [] } as any,
+    });
+    const tools = [mkTool("read"), mkTool("bash"), mkTool("todo")];
+
+    const excluded = classifyHybridTools(tools, { mode: "pi", extraExclude: ["bash"] });
+    expect(excluded.bridged.map((t) => t.piName)).toEqual(["read", "todo"]);
+    expect(excluded.excludedNative).toEqual(["bash"]);
+
+    const allowlisted = classifyHybridTools(tools, { mode: "pi", includeOnly: ["bash"] });
+    expect(allowlisted.bridged.map((t) => t.piName)).toEqual(["bash"]);
+  });
+
   test("validates tool arguments at MCP boundary and returns concise self-healing guidance", () => {
     const schema = {
       type: "object",

@@ -175,6 +175,7 @@ function createHarness(
     tasksWidget?: TasksWidgetController;
     onAnchorUpdate?: (a: SessionAnchor) => void;
     getPersistedAnchor?: () => SessionAnchor | undefined;
+    getModelRegistry?: () => never;
   } = {},
 ) {
   const mock = new MockAgyAcpServer({ onPrompt });
@@ -190,6 +191,7 @@ function createHarness(
     tasksWidget: extraManagerOptions.tasksWidget,
     onAnchorUpdate: extraManagerOptions.onAnchorUpdate,
     getPersistedAnchor: extraManagerOptions.getPersistedAnchor,
+    getModelRegistry: extraManagerOptions.getModelRegistry,
     transportFactory: ({ handlers }) => ({
       client: mock.createClient(handlers),
       dispose: async () => undefined,
@@ -252,7 +254,9 @@ describe("Bridge end-to-end integration flows", () => {
       ]);
       expect(receivedPrompts[1]).toEqual([{ type: "text", text: "Now summarize" }]);
 
-      // Verify zero systemPrompt.append or excludeDefaultComponents ever sent over ACP
+      // Pi's own system prompt and agent-stripping options are never sent over ACP.
+      // (A bridged-tool policy may ride on `_meta.antigravity.systemPrompt.append`; with no
+      // Pi tools in this turn there is nothing to bridge, so nothing is appended either.)
       const serialized = JSON.stringify(mock.receivedMethods);
       expect(serialized).not.toContain("PI_SYSTEM_PROMPT_MUST_NEVER_BE_REPLAYED");
       expect(serialized).not.toContain("excludeDefaultComponents");
@@ -384,7 +388,7 @@ describe("Bridge end-to-end integration flows", () => {
         });
         return { stopReason: "end_turn" };
       },
-      { toolBatchDebounceMs: 5, toolBatchMaxMs: 15 },
+      { toolMode: "hybrid", toolBatchDebounceMs: 5, toolBatchMaxMs: 15 },
     );
 
     try {
@@ -1222,6 +1226,196 @@ describe("Bridge end-to-end integration flows", () => {
       expect(t3Text).toContain("Are you still there?");
       expect(t3Text).not.toContain("STALE-TURN1-TEXT");
       expect(promptCalls).toBe(2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("22. Auxiliary requests never reach Antigravity: answered by the compaction model's own provider", async () => {
+    let promptCalls = 0;
+    const summaryModel = { provider: "anthropic-subscription", id: "claude-sonnet-5-5" };
+    const streamCalls: unknown[] = [];
+    const summaryStream = { kind: "delegated-summary-stream" };
+
+    const registry = {
+      find: (provider: string, id: string) =>
+        provider === summaryModel.provider && id === summaryModel.id ? summaryModel : undefined,
+      hasConfiguredAuth: () => true,
+      getAvailable: () => [summaryModel],
+      streamSimple: (model: unknown) => {
+        streamCalls.push(model);
+        return summaryStream;
+      },
+    };
+
+    const { manager } = createHarness(
+      async () => {
+        promptCalls += 1;
+        return { stopReason: "end_turn" };
+      },
+      { compactionModel: "anthropic-subscription/claude-sonnet-5-5" },
+      { getModelRegistry: () => registry as never },
+    );
+
+    try {
+      const model = manager.getModels()[0]!;
+      const ctx: Context = { messages: [{ role: "user", content: "summarize this", timestamp: 1 }] };
+
+      // Pi's summarization path: no sessionId, or an explicit auxiliary streamKind.
+      const stateless = manager.stream(model, ctx);
+      const auxiliary = manager.stream(model, ctx, { sessionId: "s-aux", streamKind: "auxiliary" });
+
+      expect(stateless).toBe(summaryStream as never);
+      expect(auxiliary).toBe(summaryStream as never);
+      expect(streamCalls).toEqual([summaryModel, summaryModel]);
+      expect(promptCalls).toBe(0);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("24. pi mode sends the bridged-tool policy as a supported prompt extension, never Pi's prompt", async () => {
+    const { manager, mock } = createHarness(async ({ sendUpdate }) => {
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      await drivePiTurn({
+        manager,
+        sessionId: "s-policy",
+        messages: [{ role: "user", content: "hello", timestamp: 1 }],
+        tools: makePiTools(),
+      });
+
+      const newSession = mock.receivedMethods.find((m) => m.method === "session/new");
+      const append = (
+        newSession?.params as
+          | { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } }
+          | undefined
+      )?._meta?.antigravity?.systemPrompt?.append;
+
+      expect(append).toBeDefined();
+      expect(append).toContain('call_mcp_tool(ServerName="pi-bridge"');
+      expect(append).toContain("read a file: pi_read");
+      expect(append).toContain("run a shell command: pi_bash");
+      expect(append).not.toContain("PI_SYSTEM_PROMPT_MUST_NEVER_BE_REPLAYED");
+      expect(JSON.stringify(mock.receivedMethods)).not.toContain("excludeDefaultComponents");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("24b. The policy is omitted in native mode and when switched off", async () => {
+    for (const overrides of [{ toolMode: "native" as const }, { toolPolicyPrompt: false }]) {
+      const { manager, mock } = createHarness(async ({ sendUpdate }) => {
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      }, overrides);
+      try {
+        await drivePiTurn({
+          manager,
+          sessionId: "s-policy-off",
+          messages: [{ role: "user", content: "hello", timestamp: 1 }],
+          tools: makePiTools(),
+        });
+        expect(JSON.stringify(mock.receivedMethods)).not.toContain("systemPrompt");
+      } finally {
+        await manager.shutdown();
+      }
+    }
+  });
+
+  test("23. Standing omo context reaches Antigravity once per session, without Pi's base prompt", async () => {
+    const receivedPrompts: unknown[][] = [];
+    const { manager, mock } = createHarness(async ({ params, sendUpdate }) => {
+      receivedPrompts.push(params.prompt as unknown[]);
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    const systemPrompt = [
+      "PI_SYSTEM_PROMPT_MUST_NEVER_BE_REPLAYED",
+      "<!-- senpi-memory:agent-1:begin -->",
+      "<agreements>",
+      "- [global] [agent] Keep questions short.",
+      "</agreements>",
+      "<!-- senpi-memory:agent-1:end -->",
+    ].join("\n");
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "first", timestamp: 1 }];
+
+      const t1 = await manager
+        .stream(model, { systemPrompt, messages: [...messages] }, { sessionId: "s-ctx" })
+        .result();
+      messages.push(t1, { role: "user", content: "second", timestamp: 2 });
+
+      await manager
+        .stream(model, { systemPrompt, messages: [...messages] }, { sessionId: "s-ctx" })
+        .result();
+
+      const first = JSON.stringify(receivedPrompts[0]);
+      expect(first).toContain("<pi-context>");
+      expect(first).toContain("Keep questions short");
+      expect(first).toContain("first");
+      expect(first).not.toContain("PI_SYSTEM_PROMPT_MUST_NEVER_BE_REPLAYED");
+
+      // Antigravity keeps it in its own history: the second turn carries only new input.
+      expect(receivedPrompts[1]).toEqual([{ type: "text", text: "second" }]);
+      expect(JSON.stringify(mock.receivedMethods)).not.toContain(
+        "PI_SYSTEM_PROMPT_MUST_NEVER_BE_REPLAYED",
+      );
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("23b. Disabling contextBlocks sends nothing but the user's own text", async () => {
+    const receivedPrompts: unknown[][] = [];
+    const { manager } = createHarness(
+      async ({ params, sendUpdate }) => {
+        receivedPrompts.push(params.prompt as unknown[]);
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+      { contextBlocks: [] },
+    );
+
+    try {
+      const model = manager.getModels()[0]!;
+      await manager
+        .stream(
+          model,
+          {
+            systemPrompt: "<agreements>\n- keep it short\n</agreements>",
+            messages: [{ role: "user", content: "hello", timestamp: 1 }],
+          },
+          { sessionId: "s-ctx-off" },
+        )
+        .result();
+
+      expect(receivedPrompts[0]).toEqual([{ type: "text", text: "hello" }]);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("22b. With no usable summary model the auxiliary request fails with actionable guidance", async () => {
+    const { manager } = createHarness(async () => ({ stopReason: "end_turn" }), {
+      compactionModel: "",
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const result = await manager
+        .stream(model, { messages: [] }, { streamKind: "auxiliary" })
+        .result();
+
+      expect(result.stopReason).toBe("error");
+      expect(result.errorMessage).toContain("No summary model answered it");
+      expect(result.errorMessage).toContain("/agy setup");
     } finally {
       await manager.shutdown();
     }

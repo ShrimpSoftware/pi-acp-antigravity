@@ -31,6 +31,8 @@ export interface HybridMcpServerOptions {
   preDetachMs: number;
   progressIntervalMs: number;
   logger?: BridgeLogger;
+  /** MCP `initialize.instructions`: how the host should prefer these tools. */
+  instructions?: string;
   onToolCall: (invocation: McpToolInvocation) => Promise<McpCallToolResult>;
 }
 
@@ -283,6 +285,7 @@ export class HybridMcpServer {
           name: MCP_BRIDGE_SERVER_NAME,
           version: "0.1.0",
         },
+        ...(this.options.instructions ? { instructions: this.options.instructions } : {}),
       });
       return;
     }

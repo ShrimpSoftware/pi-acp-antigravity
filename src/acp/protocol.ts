@@ -150,9 +150,24 @@ export interface AcpSessionStateResult {
   };
 }
 
+/**
+ * `_meta.antigravity.systemPrompt.append` is the official CLI's supported prompt
+ * extension for host integrations. The Antigravity Additional Terms permit
+ * "configuring it through supported customization and extension mechanisms (such as
+ * custom agents, MCP servers, skills, rules, hooks, plugins, or supported prompt
+ * extensions)". It adds guidance only: Antigravity keeps its own harness, its own
+ * default components, and decides every tool call itself.
+ */
+export interface AcpSessionMeta {
+  antigravity?: {
+    systemPrompt?: { append?: string };
+  };
+}
+
 export interface AcpSessionNewParams {
   cwd: string;
   mcpServers: AcpMcpServerHttp[];
+  _meta?: AcpSessionMeta;
 }
 
 export interface AcpSessionResumeParams {

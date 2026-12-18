@@ -17,6 +17,17 @@ export type AgyExecutionMode = "default" | "accept-edits" | "auto" | "plan";
 
 export type HeadlessPermissionPolicy = "fail-closed" | "allow-safe";
 
+/**
+ * Which toolset answers a turn's tool calls. Antigravity always runs its own agent
+ * loop and decides every call; this only changes which tools it is offered.
+ * - `native`: no MCP bridge; Antigravity's built-in tools only.
+ * - `hybrid`: bridge Pi's extension tools, leave file/shell tools native.
+ * - `pi`: also bridge Pi's own read/write/edit/bash/grep/find/ls and subagent tools,
+ *   with descriptions that mark them preferred. Native tools stay registered as a
+ *   fallback, so Antigravity can still choose them.
+ */
+export type ToolMode = "native" | "hybrid" | "pi";
+
 export type BridgeErrorCode =
   | "binary_not_found"
   | "auth_required"
@@ -60,7 +71,20 @@ export interface BridgeConfig {
   mode: AgyExecutionMode;
   /** Policy when `session/request_permission` arrives without interactive UI (`!ctx.hasUI`). */
   headlessPermissionPolicy: HeadlessPermissionPolicy;
-  /** Enable Hybrid loopback MCP bridge for non-overlapping Pi/omo extension tools. */
+  /** Which toolset Antigravity is offered (`native` | `hybrid` | `pi`). */
+  toolMode: ToolMode;
+  /**
+   * Send the bridged-tool policy via `_meta.antigravity.systemPrompt.append`, the official
+   * CLI's supported prompt extension. Guidance only; the harness and its own tools are untouched.
+   */
+  toolPolicyPrompt: boolean;
+  /**
+   * Names of delimited blocks to lift out of Pi's system prompt (persona, agreements,
+   * memory, skills) and re-send as user content once per ACP session. Empty disables it.
+   * Pi's base prompt and tool documentation are never sent.
+   */
+  contextBlocks: readonly string[];
+  /** @deprecated Legacy alias kept for existing configs: `false` means `toolMode: "native"`, `true` means `toolMode: "hybrid"`. */
   hybridMcp: boolean;
   /** Extra Pi tool names to exclude from Hybrid MCP bridging (in addition to built-in coding + mirror tools). */
   mcpExcludeTools: readonly string[];
@@ -113,6 +137,8 @@ export interface SessionAnchor {
   lastResponseId?: string;
   lastMessageFingerprint: string;
   mcpFingerprint: string;
+  /** Standing context blocks already delivered to this ACP session, so a resume does not repeat them. */
+  contextFingerprint?: string;
   updatedAt: number;
 }
 

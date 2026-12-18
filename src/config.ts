@@ -5,6 +5,7 @@ import type {
   AgyExecutionMode,
   BridgeConfig,
   HeadlessPermissionPolicy,
+  ToolMode,
 } from "./types.js";
 
 export type ConfigKey = keyof BridgeConfig;
@@ -30,6 +31,7 @@ export interface ConfigOptionSpec<K extends ConfigKey = ConfigKey> {
 
 const VALID_MODES = new Set<AgyExecutionMode>(["default", "accept-edits", "auto", "plan"]);
 const VALID_HEADLESS_POLICIES = new Set<HeadlessPermissionPolicy>(["fail-closed", "allow-safe"]);
+const VALID_TOOL_MODES = new Set<ToolMode>(["native", "hybrid", "pi"]);
 
 export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
   {
@@ -49,11 +51,35 @@ export const CONFIG_OPTION_SPECS: readonly ConfigOptionSpec[] = [
     globalOnly: true,
   },
   {
+    key: "toolMode",
+    type: "enum",
+    env: "PI_AGY_TOOL_MODE",
+    values: ["native", "hybrid", "pi"],
+    description:
+      "Which tools Antigravity is offered: native (its own only), hybrid (plus Pi extension tools), pi (plus Pi's file/shell/search/subagent tools, marked preferred)",
+    requiresRestart: true,
+  },
+  {
     key: "hybridMcp",
     type: "boolean",
     env: "PI_AGY_HYBRID_MCP",
-    description: "Bridge non-overlapping Pi extension tools over loopback HTTP MCP",
+    description: "Deprecated alias for toolMode (false = native, true = hybrid)",
     requiresRestart: true,
+  },
+  {
+    key: "toolPolicyPrompt",
+    type: "boolean",
+    env: "PI_AGY_TOOL_POLICY_PROMPT",
+    description:
+      "Tell Antigravity which bridged tool answers which action, via the CLI's supported systemPrompt.append prompt extension",
+    requiresRestart: true,
+  },
+  {
+    key: "contextBlocks",
+    type: "string[]",
+    env: "PI_AGY_CONTEXT_BLOCKS",
+    description:
+      "System-prompt blocks (persona, agreements, memory, skills) re-sent as user content once per ACP session (comma-separated, or 'none' to disable)",
   },
   {
     key: "mcpExcludeTools",
@@ -223,7 +249,10 @@ export function defaultConfig(homeDir = os.homedir()): BridgeConfig {
     agyBin: "agy",
     mode: "auto",
     headlessPermissionPolicy: "fail-closed",
+    toolMode: "pi",
+    toolPolicyPrompt: true,
     hybridMcp: true,
+    contextBlocks: ["senpi-memory", "self", "agreements", "memory", "available_skills"],
     mcpExcludeTools: [],
     mcpIncludeOnlyTools: [],
     idleReleaseMs: 30 * 60 * 1000,
@@ -500,8 +529,24 @@ function applyLayer(
     }
   }
 
+  // `toolMode` supersedes `hybridMcp`; a legacy alias in the same layer keeps its old
+  // meaning so existing configs are not silently upgraded to a richer toolset.
   const hybridMcp = parseBool(layer.hybridMcp);
-  if (hybridMcp !== undefined) next.hybridMcp = hybridMcp;
+  if (hybridMcp !== undefined) {
+    next.hybridMcp = hybridMcp;
+    next.toolMode = hybridMcp ? "hybrid" : "native";
+  }
+
+  if (typeof layer.toolMode === "string" && VALID_TOOL_MODES.has(layer.toolMode as ToolMode)) {
+    next.toolMode = layer.toolMode as ToolMode;
+    next.hybridMcp = next.toolMode !== "native";
+  }
+
+  const toolPolicyPrompt = parseBool(layer.toolPolicyPrompt);
+  if (toolPolicyPrompt !== undefined) next.toolPolicyPrompt = toolPolicyPrompt;
+
+  const contextBlocks = parseStringList(layer.contextBlocks);
+  if (contextBlocks !== undefined) next.contextBlocks = contextBlocks;
 
   const exclude = parseStringList(layer.mcpExcludeTools);
   if (exclude !== undefined) next.mcpExcludeTools = exclude;
@@ -597,7 +642,10 @@ export function loadConfig(options: LoadConfigOptions = {}): BridgeConfig {
       agyBin: env.PI_AGY_BIN,
       mode: env.PI_AGY_MODE,
       headlessPermissionPolicy: env.PI_AGY_HEADLESS_PERMISSION,
+      toolMode: env.PI_AGY_TOOL_MODE,
+      toolPolicyPrompt: env.PI_AGY_TOOL_POLICY_PROMPT,
       hybridMcp: env.PI_AGY_HYBRID_MCP,
+      contextBlocks: env.PI_AGY_CONTEXT_BLOCKS,
       mcpExcludeTools: env.PI_AGY_MCP_EXCLUDE,
       mcpIncludeOnlyTools: env.PI_AGY_MCP_INCLUDE_ONLY,
       idleReleaseMs: env.PI_AGY_IDLE_RELEASE_MS,

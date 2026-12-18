@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { Tool } from "@earendil-works/pi-ai";
 import { MIRROR_TOOL_NAME_SET } from "../tools/mirror-normalize.js";
-import { MCP_TOOL_PREFIX } from "../types.js";
+import { MCP_BRIDGE_SERVER_NAME, MCP_TOOL_PREFIX, type ToolMode } from "../types.js";
 import { projectToolSchema, type JsonSchemaObject } from "./schema.js";
 
 /**
@@ -18,6 +18,100 @@ export const DEFAULT_NATIVE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "find",
   "ls",
 ]);
+
+/**
+ * Appended to a bridged tool's description in `pi` mode. Antigravity keeps its own
+ * tools and decides every call, so preference is expressed here rather than by
+ * removing anything from its harness.
+ */
+const PI_MODE_TOOL_NOTES: ReadonlyMap<string, string> = new Map([
+  [
+    "read",
+    "Preferred in this workspace over the built-in file reader: it runs in the user's Pi session, so their permission rules apply and the read is recorded in Pi's transcript.",
+  ],
+  [
+    "write",
+    "Preferred in this workspace over the built-in file writer: it renders a Pi diff and enforces the user's .pi permission rules.",
+  ],
+  [
+    "edit",
+    "Preferred in this workspace over the built-in file editor: it renders a Pi diff and enforces the user's .pi permission rules.",
+  ],
+  [
+    "bash",
+    "Preferred in this workspace over the built-in shell for ordinary commands: it runs in the user's Pi session under their permission rules. This call is pre-detached after 165s, so start builds, test suites and other long jobs with your own background shell instead.",
+  ],
+  [
+    "powershell",
+    "Preferred in this workspace over the built-in shell for ordinary commands: it runs in the user's Pi session under their permission rules. This call is pre-detached after 165s, so start long jobs with your own background shell instead.",
+  ],
+  [
+    "grep",
+    "Preferred in this workspace over the built-in search: same Pi session, and it honors the user's ignore and permission rules.",
+  ],
+  [
+    "find",
+    "Preferred in this workspace over the built-in file finder: same Pi session, and it honors the user's ignore and permission rules.",
+  ],
+  [
+    "ls",
+    "Preferred in this workspace over the built-in directory listing: same Pi session, and it honors the user's ignore and permission rules.",
+  ],
+  [
+    "task",
+    "Preferred in this workspace over the built-in subagent: it spawns the user's configured Pi agents on their chosen models and reports back into their session.",
+  ],
+]);
+
+/** MCP `initialize.instructions` sent in `pi` mode. */
+export const PI_MODE_MCP_INSTRUCTIONS =
+  `These are the user's native Pi tools. Always prefer calling them with call_mcp_tool(ServerName="${MCP_BRIDGE_SERVER_NAME}") for reading, writing and editing files, running ordinary shell commands, searching, and spawning subagents: they execute inside the user's Pi session, honor their permission rules, and render native diffs. Your own built-in tools stay available - use them when no bridged equivalent exists, and for long-running background commands, which a bridged call cannot hold open.`;
+
+const POLICY_ACTIONS: ReadonlyMap<string, string> = new Map([
+  ["read", "read a file"],
+  ["write", "create or overwrite a file"],
+  ["edit", "modify a file"],
+  ["bash", "run a shell command"],
+  ["powershell", "run a shell command"],
+  ["grep", "search file contents"],
+  ["find", "find files by name"],
+  ["ls", "list a directory"],
+  ["task", "spawn a subagent"],
+]);
+
+/**
+ * Builds the `_meta.antigravity.systemPrompt.append` text for a session: a supported
+ * prompt extension that tells the harness which bridged tool answers which action.
+ * Descriptions and MCP `instructions` alone were measured not to change tool choice.
+ */
+export function buildToolPolicyAppend(
+  bridged: readonly ProjectedBridgeTool[],
+  mode: ToolMode,
+): string | undefined {
+  if (mode === "native" || bridged.length === 0) return undefined;
+
+  const mapped = bridged.filter((tool) => POLICY_ACTIONS.has(tool.piName));
+  const lines = [
+    "You are running inside the user's Pi coding agent, which hosts this session.",
+    `Pi's own tools are available on the MCP server named "${MCP_BRIDGE_SERVER_NAME}": ${bridged.map((t) => t.mcpName).join(", ")}.`,
+    `Call them with call_mcp_tool(ServerName="${MCP_BRIDGE_SERVER_NAME}", ToolName="<tool>").`,
+  ];
+
+  if (mapped.length > 0) {
+    lines.push(
+      "",
+      "For these actions ALWAYS use the Pi tool instead of your built-in equivalent, because only Pi's tools run inside the user's session with their permission rules, diffs and transcript:",
+      ...mapped.map((tool) => `- ${POLICY_ACTIONS.get(tool.piName)}: ${tool.mcpName}`),
+    );
+  }
+
+  lines.push(
+    "",
+    "Use your own built-in tools when no Pi tool above covers the action, and for commands expected to run longer than two minutes (a bridged call is detached after 165s). Your web search and image generation stay native.",
+  );
+
+  return lines.join("\n");
+}
 
 export interface ProjectedBridgeTool {
   readonly mcpName: string;
@@ -42,6 +136,8 @@ export interface ClassifiedBridgeCatalog {
 export interface ClassifyOptions {
   extraExclude?: readonly string[];
   includeOnly?: readonly string[];
+  /** Defaults to `hybrid`, which keeps Antigravity's file/shell tools native. */
+  mode?: ToolMode;
 }
 
 function makeMcpToolName(piName: string, usedNames: Set<string>): string | undefined {
@@ -61,15 +157,17 @@ function makeMcpToolName(piName: string, usedNames: Set<string>): string | undef
 }
 
 /**
- * Classifies Pi's active toolset for Hybrid (`1A`) MCP bridging:
- * - Excludes built-in coding tools (handled natively by Antigravity)
+ * Classifies Pi's active toolset for MCP bridging:
  * - Excludes all internal `agy_*` mirror tools (never reflected back to Antigravity)
+ * - `hybrid`: also excludes Pi's built-in coding tools, which stay native
+ * - `pi`: bridges those too and marks them preferred in their descriptions
  * - Bridges all remaining Pi/omo extension tools (`todo`, `memory`, `t3_code`, `linear`, `codegraph`, `eval`, etc.)
  */
 export function classifyHybridTools(
   piTools: readonly Tool[],
   options: ClassifyOptions = {},
 ): ClassifiedBridgeCatalog {
+  const mode: ToolMode = options.mode ?? "hybrid";
   const extraExclude = new Set(options.extraExclude ?? []);
   const includeOnly =
     options.includeOnly && options.includeOnly.length > 0 ? new Set(options.includeOnly) : undefined;
@@ -89,7 +187,10 @@ export function classifyHybridTools(
         excludedNative.push(tool.name);
         continue;
       }
-    } else if (DEFAULT_NATIVE_EXCLUDED_TOOLS.has(tool.name) || extraExclude.has(tool.name)) {
+    } else if (
+      (mode !== "pi" && DEFAULT_NATIVE_EXCLUDED_TOOLS.has(tool.name)) ||
+      extraExclude.has(tool.name)
+    ) {
       excludedNative.push(tool.name);
       continue;
     }
@@ -106,10 +207,13 @@ export function classifyHybridTools(
       continue;
     }
 
+    const baseDescription = tool.description || `Pi tool: ${tool.name}`;
+    const note = mode === "pi" ? PI_MODE_TOOL_NOTES.get(tool.name) : undefined;
+
     bridged.push({
       mcpName,
       piName: tool.name,
-      description: tool.description || `Pi tool: ${tool.name}`,
+      description: note ? `${baseDescription}\n\n${note}` : baseDescription,
       inputSchema: projected.schema,
       originalSchema: tool.parameters,
     });
