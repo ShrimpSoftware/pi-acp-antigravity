@@ -125,20 +125,7 @@ export function fingerprintMessages(messages: readonly Message[]): string {
   for (const msg of messages) {
     if (msg.role === "system" || msg.role === "toolResult") continue;
     if (msg.role === "user") {
-      const normalizedParts: string[] = [];
-      if (typeof msg.content === "string") {
-        const cleaned = stripEphemeralContextTags(msg.content);
-        if (cleaned.length > 0) normalizedParts.push(cleaned);
-      } else {
-        for (const part of msg.content) {
-          if (part.type === "text") {
-            const cleaned = stripEphemeralContextTags(part.text);
-            if (cleaned.length > 0) normalizedParts.push(cleaned);
-          } else {
-            normalizedParts.push(`[img:${part.mimeType}:${part.data.length}]`);
-          }
-        }
-      }
+      const normalizedParts = normalizeUserContent(msg.content);
       // Skip purely synthetic/ephemeral reminder messages (e.g. transient loop guards)
       if (normalizedParts.length === 0) continue;
       count += 1;
@@ -159,6 +146,43 @@ export function fingerprintMessages(messages: readonly Message[]): string {
     }
   }
   return `${count}:${hash.digest("hex").slice(0, 16)}`;
+}
+
+function normalizeUserContent(content: Extract<Message, { role: "user" }>["content"]): string[] {
+  const parts: string[] = [];
+  if (typeof content === "string") {
+    const cleaned = stripEphemeralContextTags(content);
+    if (cleaned.length > 0) parts.push(cleaned);
+    return parts;
+  }
+  for (const part of content) {
+    if (part.type === "text") {
+      const cleaned = stripEphemeralContextTags(part.text);
+      if (cleaned.length > 0) parts.push(cleaned);
+    } else {
+      parts.push(`[img:${part.mimeType}:${part.data.length}]`);
+    }
+  }
+  return parts;
+}
+
+function describeMessages(messages: readonly Message[]): DivergenceDetail["messages"] {
+  return messages.map((msg) => {
+    if (msg.role === "user") {
+      const text = normalizeUserContent(msg.content).join("\u0000");
+      return {
+        role: msg.role,
+        counted: text.length > 0,
+        chars: text.length,
+        hash: crypto.createHash("sha256").update(text).digest("hex").slice(0, 8),
+      };
+    }
+    if (msg.role === "assistant") {
+      const chars = msg.content.reduce((total, part) => total + (part.type === "text" ? part.text.length : 0), 0);
+      return { role: msg.role, counted: true, chars, hash: "", ...(msg.responseId ? { responseId: msg.responseId } : {}) };
+    }
+    return { role: msg.role, counted: false, chars: 0, hash: "" };
+  });
 }
 
 export function findLatestAnchorFromEntries(entries: readonly unknown[]): SessionAnchor | undefined {
@@ -195,9 +219,37 @@ function fingerprintMessageCount(fingerprint: string): number {
   return Number(fingerprint.split(":", 1)[0]);
 }
 
+const DIVERGENCE_DETAIL_MESSAGE_CAP = 40;
+
+/** Content-free description of why a history check failed, for `session.diverged` logs. */
+export interface DivergenceDetail {
+  check: "no-assistant" | "session-mismatch" | "anchor-missing" | "prefix-fingerprint";
+  messageCount: number;
+  anchorIndex?: number;
+  computedFingerprint?: string;
+  lastResponseId?: string;
+  messages: ReadonlyArray<{ role: string; counted: boolean; chars: number; hash: string; responseId?: string }>;
+}
+
 export type DivergenceCheck =
   | { status: "ok" }
-  | { status: "diverged"; reason: string };
+  | { status: "diverged"; reason: string; detail: DivergenceDetail };
+
+function diverged(
+  reason: string,
+  messages: readonly Message[],
+  detail: Omit<DivergenceDetail, "messageCount" | "messages">,
+): DivergenceCheck {
+  return {
+    status: "diverged",
+    reason,
+    detail: {
+      ...detail,
+      messageCount: messages.length,
+      messages: describeMessages(messages).slice(-DIVERGENCE_DETAIL_MESSAGE_CAP),
+    },
+  };
+}
 
 const DIVERGED_HISTORY_REASON =
   "Pi conversation history diverged from the Antigravity ACP session (e.g. via /tree rewind or manual edit). Start a new session or use /fork from the latest turn instead of replaying history.";
@@ -225,7 +277,7 @@ export function checkHistoryDivergence(
   // rewound past the anchor's committed slice.
   if (lastAssistantIdx < 0) {
     if (committedAnchor.lastResponseId) {
-      return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
+      return diverged(DIVERGED_HISTORY_REASON, messages, { check: "no-assistant" });
     }
     return { status: "ok" };
   }
@@ -239,10 +291,11 @@ export function checkHistoryDivergence(
         (committedAnchor.forkedFromSessionId !== undefined &&
           parsed.acpSessionId === committedAnchor.forkedFromSessionId);
       if (!matchesSession) {
-        return {
-          status: "diverged",
-          reason: `Pi branch points to ACP session ${parsed.acpSessionId}, but active worker holds ${committedAnchor.acpSessionId}.`,
-        };
+        return diverged(
+          `Pi branch points to ACP session ${parsed.acpSessionId}, but active worker holds ${committedAnchor.acpSessionId}.`,
+          messages,
+          { check: "session-mismatch", lastResponseId: lastAssistant.responseId },
+        );
       }
     }
   }
@@ -272,7 +325,10 @@ export function checkHistoryDivergence(
       }
     }
     if (anchorIdx < 0) {
-      return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
+      return diverged(DIVERGED_HISTORY_REASON, messages, {
+        check: "anchor-missing",
+        lastResponseId: lastAssistant.role === "assistant" ? lastAssistant.responseId : undefined,
+      });
     }
   }
 
@@ -291,7 +347,11 @@ export function checkHistoryDivergence(
     ) {
       return { status: "ok" };
     }
-    return { status: "diverged", reason: DIVERGED_HISTORY_REASON };
+    return diverged(DIVERGED_HISTORY_REASON, messages, {
+      check: "prefix-fingerprint",
+      anchorIndex: anchorIdx,
+      computedFingerprint: prefixFingerprint,
+    });
   }
 
   return { status: "ok" };

@@ -6,6 +6,7 @@ import {
   handleBeforeCompact,
   listCompactionCandidates,
   parseModelRef,
+  pickCompactionModel,
 } from "../../src/session/compaction.js";
 import { defaultConfig } from "../../src/config.js";
 import { PROVIDER_ID } from "../../src/types.js";
@@ -75,7 +76,30 @@ describe("compaction model resolution", () => {
 
   test("candidates never include Antigravity models", () => {
     const ctx = fakeContext({ provider: PROVIDER_ID, hasUI: false });
-    expect(listCompactionCandidates(ctx)).toEqual(["openai/gpt-x"]);
+    expect(listCompactionCandidates(ctx).map((candidate) => candidate.ref)).toEqual(["openai/gpt-x"]);
+  });
+
+  test("picker lists every usable model with its context size, marks the current one, and returns the bare ref", async () => {
+    const models = [
+      { provider: PROVIDER_ID, id: "gemini-4-neon", contextWindow: 1_000_000 },
+      { provider: "openai", id: "gpt-x", contextWindow: 1_000_000 },
+      { provider: "anthropic", id: "haiku", contextWindow: 200_000 },
+    ];
+    let offered: string[] = [];
+    const ctx = {
+      hasUI: true,
+      modelRegistry: { getAvailable: () => models },
+      ui: {
+        select: async (_title: string, labels: string[]) => {
+          offered = labels;
+          return labels[1];
+        },
+      },
+    } as unknown as ExtensionContext;
+
+    const picked = await pickCompactionModel(ctx, "anthropic/haiku");
+    expect(offered).toEqual(["anthropic/haiku  (200K ctx, current)", "openai/gpt-x  (1M ctx)"]);
+    expect(picked).toBe("openai/gpt-x");
   });
 });
 

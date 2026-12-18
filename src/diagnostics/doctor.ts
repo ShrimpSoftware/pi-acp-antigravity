@@ -17,7 +17,11 @@ import {
   type ConfigScope,
 } from "../config.js";
 import { HybridMcpServer } from "../mcp/server.js";
-import { checkCompactionModel, pickCompactionModel } from "../session/compaction.js";
+import {
+  checkCompactionModel,
+  listCompactionCandidates,
+  pickCompactionModel,
+} from "../session/compaction.js";
 import type { BridgeSessionManager } from "../session/manager.js";
 import type { TasksWidgetController } from "../tools/tasks-widget.js";
 import type { AgyExecutionMode, BridgeConfig } from "../types.js";
@@ -35,6 +39,7 @@ const SUBCOMMANDS: readonly { value: string; description: string }[] = [
   { value: "usage", description: "Show 5-hour and weekly Antigravity quota bars" },
   { value: "doctor", description: "Run binary, ACP, loopback MCP, quota, and compaction health checks" },
   { value: "setup", description: "Check everything and guide first-time setup (compaction model)" },
+  { value: "compaction", description: "Pick the compaction summary model from the full list: /agy compaction [provider/modelId]" },
   { value: "login", description: "Launch official `agy login` authentication" },
 ];
 
@@ -443,6 +448,33 @@ export async function handleAgyCommand(
       return;
     }
 
+    case "compaction": {
+      const current = manager.config.compactionModel;
+      const requested = parts[1];
+      if (requested) {
+        const check = checkCompactionModel(ctx, requested);
+        if (!check.ok) {
+          notify(check.reason, "error");
+          return;
+        }
+        await applySetOption("compactionModel", requested, "global", ctx, manager, notify, configOptions);
+        return;
+      }
+      const candidates = listCompactionCandidates(ctx);
+      if (candidates.length === 0) {
+        notify("No non-Antigravity models with credentials were found in Pi. Add a provider first.", "warning");
+        return;
+      }
+      if (!ctx.hasUI) return;
+      const picked = await pickCompactionModel(ctx, current);
+      if (picked) {
+        await applySetOption("compactionModel", picked, "global", ctx, manager, notify, configOptions);
+      } else {
+        notify(current ? `Compaction model unchanged: ${current}` : "No compaction model chosen.", "info");
+      }
+      return;
+    }
+
     case "setup": {
       notify("Checking Antigravity bridge setup...", "info");
       const report = await runDoctorReport(manager, tasksWidget, ctx.cwd);
@@ -453,7 +485,7 @@ export async function handleAgyCommand(
         notify("Set one with `/agy set compactionModel <provider/modelId>`.", "warning");
         return;
       }
-      const picked = await pickCompactionModel(ctx);
+      const picked = await pickCompactionModel(ctx, manager.config.compactionModel);
       if (picked) {
         await applySetOption("compactionModel", picked, "global", ctx, manager, notify, configOptions);
       } else {
@@ -677,7 +709,7 @@ export async function handleAgyCommand(
 
     default: {
       notify(
-        "Usage: /agy [status | config | set <key> <value> [--project] | get <key> | reset <key|all> | mode <mode> | restart | usage | doctor | setup | login]",
+        "Usage: /agy [status | config | set <key> <value> [--project] | get <key> | reset <key|all> | mode <mode> | restart | usage | doctor | setup | compaction | login]",
         "info",
       );
     }

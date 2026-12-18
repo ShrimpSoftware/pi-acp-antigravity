@@ -47,21 +47,49 @@ export function checkCompactionModel(
   return { ok: true, model };
 }
 
-export function listCompactionCandidates(ctx: Pick<ExtensionContext, "modelRegistry">): string[] {
+export interface CompactionCandidate {
+  ref: string;
+  contextWindow?: number;
+}
+
+export function listCompactionCandidates(
+  ctx: Pick<ExtensionContext, "modelRegistry">,
+): CompactionCandidate[] {
   return ctx.modelRegistry
     .getAvailable()
     .filter((m) => m.provider !== PROVIDER_ID)
-    .map((m) => `${m.provider}/${m.id}`)
-    .sort();
+    .map((m) => ({ ref: `${m.provider}/${m.id}`, contextWindow: m.contextWindow }))
+    .sort((a, b) => a.ref.localeCompare(b.ref));
 }
 
-export async function pickCompactionModel(ctx: ExtensionContext): Promise<string | undefined> {
+function formatContextWindow(tokens: number | undefined): string | undefined {
+  if (!tokens) return undefined;
+  return tokens >= 1_000_000
+    ? `${Number((tokens / 1_000_000).toFixed(1))}M ctx`
+    : `${Math.round(tokens / 1000)}K ctx`;
+}
+
+function formatCompactionCandidate(candidate: CompactionCandidate, current?: string): string {
+  const notes = [
+    formatContextWindow(candidate.contextWindow),
+    candidate.ref === current ? "current" : undefined,
+  ].filter((note): note is string => note !== undefined);
+  return notes.length > 0 ? `${candidate.ref}  (${notes.join(", ")})` : candidate.ref;
+}
+
+export async function pickCompactionModel(
+  ctx: ExtensionContext,
+  current?: string,
+): Promise<string | undefined> {
   const candidates = listCompactionCandidates(ctx);
   if (candidates.length === 0) return undefined;
-  return ctx.ui.select(
+  const labels = candidates.map((candidate) => formatCompactionCandidate(candidate, current));
+  const picked = await ctx.ui.select(
     "Pick a model to write compaction summaries (Antigravity can't, so a different provider is needed)",
-    candidates,
+    labels,
   );
+  const index = picked === undefined ? -1 : labels.indexOf(picked);
+  return index >= 0 ? candidates[index]!.ref : undefined;
 }
 
 export interface CompactionHookDeps {

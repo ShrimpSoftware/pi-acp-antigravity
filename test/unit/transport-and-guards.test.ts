@@ -520,9 +520,23 @@ describe("Anchor responseId & history divergence detection", () => {
     expect(checkHistoryDivergence([summary, asst2, user3], anchor)).toEqual({ status: "ok" });
 
     const editedUser2: Message = { role: "user", content: "rewritten", timestamp: 3 };
-    expect(checkHistoryDivergence([user1, asst1, editedUser2, asst2, user3], anchor).status).toBe("diverged");
+    const edited = checkHistoryDivergence([user1, asst1, editedUser2, asst2, user3], anchor);
+    if (edited.status !== "diverged") throw new Error("expected an edited prefix to diverge");
+    expect(edited.detail.check).toBe("prefix-fingerprint");
+    expect(edited.detail.computedFingerprint).toMatch(/^4:/);
+    expect(edited.detail.messageCount).toBe(5);
+    expect(edited.detail.messages.map((m) => `${m.role}:${m.counted}`)).toEqual([
+      "user:true",
+      "assistant:true",
+      "user:true",
+      "assistant:true",
+      "user:true",
+    ]);
+    expect(JSON.stringify(edited.detail)).not.toContain("rewritten");
 
-    expect(checkHistoryDivergence([summary, asst1, user3], anchor).status).toBe("diverged");
+    const missing = checkHistoryDivergence([summary, asst1, user3], anchor);
+    if (missing.status !== "diverged") throw new Error("expected a missing anchored response to diverge");
+    expect(missing.detail.check).toBe("anchor-missing");
   });
 
   test("ignores ephemeral omo-senpi context wrappers, transient loop-guard reminders, and pruned toolResults", () => {

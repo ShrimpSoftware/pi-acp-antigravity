@@ -19,6 +19,7 @@ import { getAgyCommandCompletions, handleAgyCommand } from "../../src/diagnostic
 import { BridgeLogger } from "../../src/diagnostics/logger.js";
 import { BridgeSessionManager } from "../../src/session/manager.js";
 import { TasksWidgetController } from "../../src/tools/tasks-widget.js";
+import { PROVIDER_ID } from "../../src/types.js";
 import { MockAgyAcpServer } from "../helpers/mock-agy-acp.js";
 
 const tempDirs: string[] = [];
@@ -290,6 +291,75 @@ describe("/agy commands & argument completions", () => {
       notifications.length = 0;
       await handleAgyCommand("restart", ctx, manager, tasksWidget, { homeDir, env: {} });
       expect(notifications.at(-1)?.level).toBe("info");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("/agy compaction lists every usable model, validates a direct ref, and saves the pick", async () => {
+    const { homeDir, cwd } = makeTempWorkspace();
+    const mock = new MockAgyAcpServer();
+    const cfg = loadConfig({ homeDir, cwd, env: {} });
+    const logger = new BridgeLogger({ logDir: cfg.logDir, debug: cfg.debug });
+    const tasksWidget = new TasksWidgetController();
+    const manager = new BridgeSessionManager({
+      config: cfg,
+      logger,
+      tasksWidget,
+      transportFactory: ({ handlers }) => ({
+        client: mock.createClient(handlers),
+        dispose: async () => undefined,
+      }),
+    });
+    const models = [
+      { provider: PROVIDER_ID, id: "gemini-4-neon", contextWindow: 1_000_000 },
+      { provider: "openai", id: "gpt-x", contextWindow: 1_000_000 },
+      { provider: "anthropic", id: "haiku", contextWindow: 200_000 },
+    ];
+    const modelRegistry = {
+      find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
+      hasConfiguredAuth: () => true,
+      getAvailable: () => models,
+    };
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const offered: string[][] = [];
+    const ctx = (pick?: string) =>
+      ({
+        cwd,
+        hasUI: true,
+        modelRegistry,
+        ui: {
+          notify: (msg: string, level = "info") => notifications.push({ msg, level }),
+          select: async (_title: string, labels: string[]) => {
+            offered.push(labels);
+            return pick === undefined ? undefined : labels.find((label) => label.startsWith(pick));
+          },
+        },
+      }) as unknown as ExtensionCommandContext;
+    const options = { homeDir, env: {} };
+
+    try {
+      await handleAgyCommand("compaction", ctx(), manager, tasksWidget, options);
+      expect(offered.at(-1)).toEqual(["anthropic/haiku  (200K ctx)", "openai/gpt-x  (1M ctx)"]);
+      expect(notifications.at(-1)?.msg).toBe("No compaction model chosen.");
+      expect(manager.config.compactionModel).toBe("");
+
+      await handleAgyCommand("compaction nope/missing", ctx(), manager, tasksWidget, options);
+      expect(notifications.at(-1)?.level).toBe("error");
+      await handleAgyCommand(`compaction ${PROVIDER_ID}/gemini-4-neon`, ctx(), manager, tasksWidget, options);
+      expect(notifications.at(-1)?.level).toBe("error");
+      expect(manager.config.compactionModel).toBe("");
+
+      await handleAgyCommand("compaction", ctx("anthropic/haiku"), manager, tasksWidget, options);
+      expect(manager.config.compactionModel).toBe("anthropic/haiku");
+      expect(loadConfig({ homeDir, cwd, env: {} }).compactionModel).toBe("anthropic/haiku");
+
+      await handleAgyCommand("compaction openai/gpt-x", ctx(), manager, tasksWidget, options);
+      expect(manager.config.compactionModel).toBe("openai/gpt-x");
+
+      await handleAgyCommand("compaction", ctx(), manager, tasksWidget, options);
+      expect(offered.at(-1)).toEqual(["anthropic/haiku  (200K ctx)", "openai/gpt-x  (1M ctx, current)"]);
+      expect(notifications.at(-1)?.msg).toBe("Compaction model unchanged: openai/gpt-x");
     } finally {
       await manager.shutdown();
     }

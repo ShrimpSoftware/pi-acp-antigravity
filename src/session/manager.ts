@@ -463,6 +463,7 @@ export class BridgeSessionManager {
         sessionKey,
         expectedFingerprint: persistedAnchor?.lastMessageFingerprint,
         expectedResponseId: persistedAnchor?.lastResponseId,
+        detail: divergence.detail,
       });
       writer.fail(new BridgeError("session_diverged", divergence.reason, { retryable: false }), false);
       return;

@@ -90,6 +90,7 @@ Every setting can be inspected, changed, persisted (globally or per-project), an
 | `/agy usage` | Formatted 5-hour and weekly Antigravity quota bars (0 turns consumed) |
 | `/agy doctor` | Live health check for `agy` binary, ACP handshake/capabilities, loopback MCP auth, quota, compaction model, and logs |
 | `/agy setup` | Runs the doctor checks, then walks you through picking the non-Antigravity model that writes compaction summaries |
+| `/agy compaction [provider/modelId]` | Shows every usable non-Antigravity model with its context size (your current choice marked) and saves your pick; with a model id it validates and saves it directly |
 | `/agy login` | Launch official `agy login` authentication |
 
 ---
@@ -139,7 +140,7 @@ Example commands:
 
 Pi compacts long sessions by asking a model to summarize older turns. Antigravity must not serve that kind of stateless request (it would break its ToS), so while an Antigravity model is active the bridge hands compaction to a model you choose:
 
-- **One-time setup:** `/agy setup`, or `/agy set compactionModel <provider>/<modelId>` (env: `PI_AGY_COMPACTION_MODEL`). The model must already be configured in Pi with working credentials and cannot be an Antigravity model. `/agy doctor` reports its status.
+- **One-time setup:** `/agy setup`, `/agy compaction` (browse the full model list with context sizes), or `/agy set compactionModel <provider>/<modelId>` (env: `PI_AGY_COMPACTION_MODEL`). The model must already be configured in Pi with working credentials and cannot be an Antigravity model. `/agy doctor` reports its status.
 - **No model chosen yet:** the first compaction in an interactive UI asks you to pick one, saves it, and continues. Without a UI (headless RPC), compaction is cancelled with a clear message and your history is untouched.
 - **If the summary fails:** compaction is cancelled and your context is left unchanged. It never falls back to Antigravity or to a lossy checkpoint.
 - **Session continuity:** after compaction the same Antigravity session continues. Only new user input is sent, and the compacted history is never replayed.

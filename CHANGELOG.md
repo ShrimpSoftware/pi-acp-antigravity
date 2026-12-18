@@ -2,6 +2,14 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.1.7] - 2026-12-18
+
+### Added
+- **`/agy compaction`** shows every usable non-Antigravity model with its context size (current choice marked) and saves your pick. `/agy compaction <provider/modelId>` validates and saves a model directly.
+
+### Changed
+- **`session.diverged` log entries now explain themselves.** They record which check failed (`no-assistant`, `session-mismatch`, `anchor-missing`, or `prefix-fingerprint`), the computed fingerprint, and a content-free breakdown of the messages the bridge saw (role, whether it counted toward the fingerprint, size, short hash), so a false divergence, for example after a fork, can be traced to the exact extra or changed message.
+
 ## [0.1.6] - 2026-12-18
 
 ### Fixed
