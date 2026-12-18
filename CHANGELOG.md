@@ -2,7 +2,7 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-18
 
 ### Added
 - **Antigravity now actually uses Pi's tools (`toolPolicyPrompt`).** Marking bridged tools "preferred" in their descriptions and in MCP `initialize.instructions` did not change which tool the model picked. The bridge now also sends a per-action tool policy through `_meta.antigravity.systemPrompt.append`, the official CLI's own prompt extension, naming the `call_mcp_tool(ServerName="pi-bridge", ToolName=...)` wrapper Antigravity uses to reach MCP tools. Verified live against `agy` 1.5.32 / `gemini-4-carbon`: asked to read a file, it called `pi_read`, Pi executed the read, and the answer came back from Pi's result. Guidance only - Antigravity keeps its own harness and every built-in tool, and still decides each call. Disable with `/agy set toolPolicyPrompt false`.
