@@ -141,6 +141,8 @@ export interface SessionAnchor {
   contextFingerprint?: string;
   /** Pi session that owns this ACP session; a fork or copied transcript must not resume it. */
   piSessionId?: string;
+  /** Directives (e.g. `<ultrawork-mode>`) this ACP session has already received. */
+  directiveFingerprints?: string[];
   updatedAt: number;
 }
 

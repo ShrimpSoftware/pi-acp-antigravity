@@ -2,6 +2,17 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.2] - 2026-12-18
+
+### Added
+- **`/agy doctor` reports whether the host's session id is readable.** Fork detection depends on it, so an unreadable id now shows as a warning instead of silently disabling it. Summary routing no longer needs it.
+
+### Fixed
+- **Compaction under omo no longer reaches Antigravity (0.2.1 did not fix it there).** 0.2.1 told a summary request apart from a turn by comparing its `sessionId` with the host's own session id. senpi does give summaries a fresh id, and the failing processes had loaded 0.2.1, yet the summary still reached Antigravity and was rejected by the divergence check, ending in the lossy checkpoint. The comparison is skipped whenever the host's session id cannot be read, which is the likely cause but is not yet confirmed on a live omo session. The rule no longer depends on the session id: senpi stamps every interactive turn `streamKind: "main"` and never sets it on a summary, so on a senpi engine a request without `streamKind` is auxiliary and goes to the compaction model. Upstream Pi, which never sets `streamKind`, keeps the session-id comparison.
+- **Antigravity now knows which host it runs in.** The tool policy said "You are running inside the user's Pi coding agent", so under omo the model went looking for `~/.pi/agent/omo.json` and `~/.pi/agent/settings.json` - where nothing lives. The bridge now reads the host's own `<APP>_CODING_AGENT_DIR` variable (Pi's convention; omo sets `OMO_CODING_AGENT_DIR`) and tells the model the real host and directory, e.g. "omo, a fork of the Pi coding agent ... under `~/.omo/agent` - not `~/.pi/agent`".
+- **`ulw` works in a forked or fresh Antigravity session.** omo sends the full ultrawork directive once, then on re-mention only a reminder that "the ultrawork directive above remains binding". A fork, or a worker that could not resume, starts an Antigravity session that never received the directive, so the reminder pointed at nothing and the model carried on without it. The bridge now tracks which directives each Antigravity session has actually received and carries the latest `<ultrawork-mode>` from the transcript into a session that has not - once, never duplicating a directive already in the current turn. The record rides on the session anchor, so a genuine resume does not repeat it, and a native fork inherits it. Verified live: a fresh session given only the reminder opened with `ULTRAWORK MODE ENABLED!`.
+- **The latest copy of a context block wins.** Block extraction took the first match, so a block later replaced in the system prompt was delivered in its stale form.
+
 ## [0.2.1] - 2026-12-18
 
 ### Security

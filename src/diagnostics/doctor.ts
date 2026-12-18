@@ -310,6 +310,13 @@ export async function runDoctorReport(
       `[OK] Tools: mode=${manager.config.toolMode}, policy=${policy}, bridged=${catalog.bridged.length}, left native=${catalog.excludedNative.length}`,
     );
   }
+  // Fork detection compares anchors against the host's session id; without it a forked
+  // session can resume the Antigravity session it forked away from.
+  lines.push(
+    manager.hostSessionId
+      ? `[OK] Host session id readable (fork detection active)`
+      : `[WARN] Host session id not readable - fork detection is inactive; summaries are still routed by streamKind`,
+  );
   lines.push(
     `[INFO] Standing context blocks: ${
       manager.config.contextBlocks.length > 0 ? manager.config.contextBlocks.join(", ") : "(disabled)"

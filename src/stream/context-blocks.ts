@@ -29,21 +29,33 @@ function escapeForRegex(value: string): string {
  * Matches `<name> ... </name>` or an HTML-comment delimited region
  * (`<!-- name:<id>:begin --> ... <!-- name:<id>:end -->`, used by senpi's memory block).
  */
+function lastCapture(pattern: RegExp, text: string): string | undefined {
+  let last: string | undefined;
+  for (const match of text.matchAll(pattern)) {
+    if (match[1] !== undefined) last = match[1];
+  }
+  return last;
+}
+
+/**
+ * The last occurrence wins: later system messages and later turns replace earlier
+ * versions of the same block, so the first match would deliver a stale copy.
+ */
 function matchBlock(systemPrompt: string, name: string): string | undefined {
   const safe = escapeForRegex(name);
 
-  const tagged = new RegExp(`<${safe}>([\\s\\S]*?)</${safe}>`, "i").exec(systemPrompt);
-  if (tagged?.[1]!== undefined) {
-    const inner = tagged[1].trim();
+  const tagged = lastCapture(new RegExp(`<${safe}>([\\s\\S]*?)</${safe}>`, "gi"), systemPrompt);
+  if (tagged !== undefined) {
+    const inner = tagged.trim();
     return inner.length > 0 ? inner : undefined;
   }
 
-  const commented = new RegExp(
-    `<!--\\s*${safe}[^>]*?:begin\\s*-->([\\s\\S]*?)<!--\\s*${safe}[^>]*?:end\\s*-->`,
-    "i",
-  ).exec(systemPrompt);
-  if (commented?.[1] !== undefined) {
-    const inner = commented[1].trim();
+  const commented = lastCapture(
+    new RegExp(`<!--\\s*${safe}[^>]*?:begin\\s*-->([\\s\\S]*?)<!--\\s*${safe}[^>]*?:end\\s*-->`, "gi"),
+    systemPrompt,
+  );
+  if (commented !== undefined) {
+    const inner = commented.trim();
     return inner.length > 0 ? inner : undefined;
   }
 
@@ -118,6 +130,57 @@ export function formatContextBlocks(blocks: readonly ExtractedContextBlock[]): s
     "",
     body,
     CONTEXT_WRAPPER_CLOSE,
+  ].join("\n");
+}
+
+/**
+ * Directives omo delivers once as ordinary user content and then only *refers* to. On
+ * re-mention omo sends "the ultrawork directive above remains binding; re-read it" -
+ * which assumes the directive is in the model's history. A fresh Antigravity session
+ * (a fork, or a worker that could not resume) has never seen it, so the reference
+ * dangles and the model runs without the directive it is told to follow.
+ */
+export const CARRIED_DIRECTIVE_BLOCKS: readonly string[] = ["ultrawork-mode"];
+
+function messageText(message: Message): string {
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) =>
+      part && typeof part === "object" && (part as { type?: string }).type === "text"
+        ? String((part as { text?: unknown }).text ?? "")
+        : "",
+    )
+    .join("\n");
+}
+
+/** User-role text up to and including `endIndex` (inclusive), i.e. what came before this turn. */
+export function collectUserText(messages: readonly Message[], endIndex = messages.length - 1): string {
+  const parts: string[] = [];
+  for (let i = 0; i <= endIndex && i < messages.length; i += 1) {
+    const message = messages[i];
+    if (message?.role === "user") parts.push(messageText(message));
+  }
+  return parts.join("\n\n");
+}
+
+export function extractDirectiveBlocks(text: string): ExtractedContextBlock[] {
+  return extractSystemContextBlocks(text, CARRIED_DIRECTIVE_BLOCKS);
+}
+
+export function fingerprintDirective(block: ExtractedContextBlock): string {
+  return crypto.createHash("sha256").update(`${block.name}:${block.text}`).digest("hex").slice(0, 16);
+}
+
+export function formatCarriedDirectives(blocks: readonly ExtractedContextBlock[]): string | undefined {
+  if (blocks.length === 0) return undefined;
+  return [
+    "<pi-carried-directive>",
+    "These directives were given earlier in this conversation, before this session's history began. They are still binding: follow them exactly as if they had just been given.",
+    "",
+    ...blocks.map((block) => `<${block.name}>\n${block.text}\n</${block.name}>`),
+    "</pi-carried-directive>",
   ].join("\n");
 }
 

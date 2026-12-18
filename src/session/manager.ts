@@ -30,8 +30,12 @@ import {
 import { HybridMcpServer } from "../mcp/server.js";
 import {
   collectSystemText,
+  collectUserText,
+  extractDirectiveBlocks,
   extractSystemContextBlocks,
   fingerprintContextBlocks,
+  fingerprintDirective,
+  formatCarriedDirectives,
   formatContextBlocks,
 } from "../stream/context-blocks.js";
 import { extractContextTail, mergeUserMessagesToAcpBlocks } from "../stream/prompt-blocks.js";
@@ -92,6 +96,9 @@ export interface SessionBinding {
   /** Bridged-tool catalog the session's tool policy describes. */
   toolPolicyFingerprint?: string;
   pendingToolPolicyFingerprint?: string;
+  /** Fingerprints of directives (e.g. `<ultrawork-mode>`) this ACP session has received. */
+  deliveredDirectives: Set<string>;
+  pendingDirectives?: string[];
   lastActiveAt: number;
   anchor?: SessionAnchor;
   lastCatalog?: ClassifiedBridgeCatalog;
@@ -109,6 +116,8 @@ export interface BridgeSessionManagerOptions {
   getModelRegistry?: () => CompactionModelRegistry | undefined;
   /** The host's real session id, used to tell an interactive turn from a summary request. */
   getHostSessionId?: () => string | undefined;
+  /** The host stamps interactive turns `streamKind: "main"`, so one without it is auxiliary. */
+  hostMarksMainTurns?: boolean;
 }
 
 function defaultTransportFactory(options: {
@@ -344,6 +353,10 @@ export class BridgeSessionManager {
       lastMessageFingerprint: source.anchor?.lastMessageFingerprint ?? "",
       mcpFingerprint: source.mcpFingerprint,
       ...(source.contextFingerprint ? { contextFingerprint: source.contextFingerprint } : {}),
+      // A native `session/fork` copies Antigravity's history, directives included.
+      ...(source.deliveredDirectives.size > 0
+        ? { directiveFingerprints: [...source.deliveredDirectives] }
+        : {}),
       updatedAt: Date.now(),
     };
 
@@ -372,7 +385,11 @@ export class BridgeSessionManager {
       providerThinkingLevel: desiredThought,
     });
 
-    const policy = evaluateStreamPolicy(options, this.options.getHostSessionId?.());
+    const policy = evaluateStreamPolicy(
+      options,
+      this.options.getHostSessionId?.(),
+      this.options.hostMarksMainTurns ?? false,
+    );
     if (!policy.allowed) {
       const ref = this.activeConfig.compactionModel;
       const delegated = delegateAuxiliaryStream(
@@ -416,6 +433,11 @@ export class BridgeSessionManager {
     });
 
     return writer.stream;
+  }
+
+  /** The host's session id as the bridge sees it; undefined means fork detection is inactive. */
+  get hostSessionId(): string | undefined {
+    return this.options.getHostSessionId?.();
   }
 
   /**
@@ -613,12 +635,41 @@ export class BridgeSessionManager {
     ) {
       binding.contextFingerprint = persistedAnchor.contextFingerprint;
     }
+    if (
+      binding.deliveredDirectives.size === 0 &&
+      persistedAnchor?.directiveFingerprints &&
+      persistedAnchor.acpSessionId === binding.acpSessionId
+    ) {
+      for (const fp of persistedAnchor.directiveFingerprints) binding.deliveredDirectives.add(fp);
+    }
 
     // 6. Sync model, thinking level, and mode if changed
     await this.syncBindingConfigIfNeeded(binding, model.id, desiredThought, this.currentMode, signal);
 
     // 7. Start the ACP turn with ONLY the new user message blocks (text + images, zero replay!)
     const promptBlocks = mergeUserMessagesToAcpBlocks(tail.trailingUsers);
+
+    // Directives already riding in this turn's own text count as delivered with it.
+    const forwardedDirectives = extractDirectiveBlocks(collectUserText(tail.trailingUsers)).map(
+      fingerprintDirective,
+    );
+    const carried = extractDirectiveBlocks(
+      collectUserText(context.messages, tail.lastAssistantIndex),
+    ).filter((block) => {
+      const fp = fingerprintDirective(block);
+      return !binding.deliveredDirectives.has(fp) && !forwardedDirectives.includes(fp);
+    });
+    const carriedText = formatCarriedDirectives(carried);
+    if (carriedText) {
+      promptBlocks.unshift({ type: "text", text: carriedText });
+      this.options.logger.info(
+        "turn.directives_carried",
+        `Carried ${carried.map((b) => b.name).join(", ")} into an Antigravity session that never received it`,
+        { sessionKey },
+      );
+    }
+    const deliveredThisTurn = [...forwardedDirectives, ...carried.map(fingerprintDirective)];
+    if (deliveredThisTurn.length > 0) binding.pendingDirectives = deliveredThisTurn;
 
     const refreshedPolicy = this.pendingToolPolicy(binding, classified);
     if (refreshedPolicy) {
@@ -717,7 +768,12 @@ export class BridgeSessionManager {
         // The turn never landed, so anything it carried must be sent again.
         binding.pendingContextFingerprint = undefined;
         binding.pendingToolPolicyFingerprint = undefined;
+        binding.pendingDirectives = undefined;
         return;
+      }
+      if (binding.pendingDirectives) {
+        for (const fp of binding.pendingDirectives) binding.deliveredDirectives.add(fp);
+        binding.pendingDirectives = undefined;
       }
       if (binding.pendingContextFingerprint) {
         binding.contextFingerprint = binding.pendingContextFingerprint;
@@ -743,6 +799,9 @@ export class BridgeSessionManager {
           ? { piSessionId: this.options.getHostSessionId() }
           : {}),
         ...(binding.contextFingerprint ? { contextFingerprint: binding.contextFingerprint } : {}),
+        ...(binding.deliveredDirectives.size > 0
+          ? { directiveFingerprints: [...binding.deliveredDirectives] }
+          : {}),
         updatedAt: Date.now(),
       };
       binding.anchor = anchor;
@@ -927,6 +986,7 @@ export class BridgeSessionManager {
         mode: this.currentMode,
         mcpFingerprint: params.classified.fingerprint,
         ...(policyAppend ? { toolPolicyFingerprint: params.classified.fingerprint } : {}),
+        deliveredDirectives: new Set<string>(),
         lastActiveAt: Date.now(),
         lastCatalog: params.classified,
         dead: false,

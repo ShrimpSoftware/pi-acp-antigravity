@@ -15,6 +15,7 @@ import { formatCompactQuotaStatus } from "./catalog/quota.js";
 import { loadConfig, saveConfigOption } from "./config.js";
 import { getAgyCommandCompletions, handleAgyCommand } from "./diagnostics/doctor.js";
 import { BridgeLogger } from "./diagnostics/logger.js";
+import { detectHostEnvironment } from "./mcp/classifier.js";
 import { findLatestAnchorFromEntries } from "./session/anchor.js";
 import { checkCompactionModel, handleBeforeCompact } from "./session/compaction.js";
 import { BridgeSessionManager } from "./session/manager.js";
@@ -51,6 +52,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     tasksWidget,
     getWorkingDirectory: () => latestCtx?.cwd ?? process.cwd(),
     getModelRegistry: () => latestCtx?.modelRegistry,
+    hostMarksMainTurns: detectHostEnvironment().marksMainTurns,
     getHostSessionId: () => {
       try {
         const sm = latestCtx?.sessionManager as { getSessionId?: () => unknown } | undefined;

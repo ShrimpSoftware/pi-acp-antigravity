@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import type { Tool } from "@earendil-works/pi-ai";
 import { MIRROR_TOOL_NAME_SET } from "../tools/mirror-normalize.js";
 import { MCP_BRIDGE_SERVER_NAME, MCP_TOOL_PREFIX, type ToolMode } from "../types.js";
@@ -79,35 +81,105 @@ const POLICY_ACTIONS: ReadonlyMap<string, string> = new Map([
   ["task", "spawn a subagent"],
 ]);
 
+export interface HostEnvironment {
+  /** Short name used in prose: "omo", "Pi". */
+  readonly name: string;
+  /** How the host introduces itself: "omo, a fork of the Pi coding agent". */
+  readonly label: string;
+  /** Where the host keeps its configuration, sessions and state. */
+  readonly agentDir: string;
+  readonly isPiFork: boolean;
+  /**
+   * The host stamps every interactive turn `streamKind: "main"`, so a request without it
+   * is auxiliary (a summary). True on senpi-based hosts such as omo, where it is the one
+   * signal that does not depend on reading the host's session id. Upstream Pi never sets
+   * `streamKind`, so there the absence means nothing.
+   */
+  readonly marksMainTurns: boolean;
+}
+
+/**
+ * Pi and its forks export `<APP>_CODING_AGENT_DIR` for the process (Pi's own convention:
+ * `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`). Without this, the model assumes stock Pi
+ * and goes looking for `~/.pi/agent/...` inside an omo session, where nothing lives.
+ */
+export function detectHostEnvironment(env: NodeJS.ProcessEnv = process.env): HostEnvironment {
+  const dirFor = (prefix: string): string | undefined => {
+    const value = env[`${prefix}_CODING_AGENT_DIR`];
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  };
+
+  const marksMainTurns =
+    dirFor("SENPI") !== undefined || (typeof env.SENPI_RUNTIME === "string" && env.SENPI_RUNTIME !== "");
+
+  const omoDir = dirFor("OMO") ?? dirFor("SENPI");
+  if (omoDir) {
+    return {
+      name: "omo",
+      label: "omo, a fork of the Pi coding agent",
+      agentDir: omoDir,
+      isPiFork: true,
+      marksMainTurns,
+    };
+  }
+
+  const fork = Object.keys(env)
+    .map((key) => /^([A-Z][A-Z0-9]*)_CODING_AGENT_DIR$/.exec(key)?.[1])
+    .find((prefix): prefix is string => prefix !== undefined && prefix !== "PI" && dirFor(prefix) !== undefined);
+  if (fork) {
+    const name = fork.toLowerCase();
+    return {
+      name,
+      label: `${name}, a fork of the Pi coding agent`,
+      agentDir: dirFor(fork)!,
+      isPiFork: true,
+      marksMainTurns,
+    };
+  }
+
+  return {
+    name: "Pi",
+    label: "the Pi coding agent",
+    agentDir: dirFor("PI") ?? path.join(os.homedir(), ".pi", "agent"),
+    isPiFork: false,
+    marksMainTurns,
+  };
+}
+
 /**
  * Builds the `_meta.antigravity.systemPrompt.append` text for a session: a supported
- * prompt extension that tells the harness which bridged tool answers which action.
- * Descriptions and MCP `instructions` alone were measured not to change tool choice.
+ * prompt extension that tells the harness which host it runs in and which bridged tool
+ * answers which action. Descriptions and MCP `instructions` alone were measured not to
+ * change tool choice.
  */
 export function buildToolPolicyAppend(
   bridged: readonly ProjectedBridgeTool[],
   mode: ToolMode,
+  host: HostEnvironment = detectHostEnvironment(),
 ): string | undefined {
   if (mode === "native" || bridged.length === 0) return undefined;
 
   const mapped = bridged.filter((tool) => POLICY_ACTIONS.has(tool.piName));
   const lines = [
-    "You are running inside the user's Pi coding agent, which hosts this session.",
-    `Pi's own tools are available on the MCP server named "${MCP_BRIDGE_SERVER_NAME}": ${bridged.map((t) => t.mcpName).join(", ")}.`,
+    `You are running inside ${host.label}, which hosts this session.`,
+    `Its configuration, sessions, skills and state live under ${host.agentDir}${
+      host.isPiFork ? " - not ~/.pi/agent, which stock Pi uses" : ""
+    }.`,
+    `${host.name}'s own tools are available on the MCP server named "${MCP_BRIDGE_SERVER_NAME}": ${bridged.map((t) => t.mcpName).join(", ")}.`,
     `Call them with call_mcp_tool(ServerName="${MCP_BRIDGE_SERVER_NAME}", ToolName="<tool>").`,
   ];
 
   if (mapped.length > 0) {
     lines.push(
       "",
-      "For these actions ALWAYS use the Pi tool instead of your built-in equivalent, because only Pi's tools run inside the user's session with their permission rules, diffs and transcript:",
+      `For these actions ALWAYS use the ${host.name} tool instead of your built-in equivalent, because only ${host.name}'s tools run inside the user's session with their permission rules, diffs and transcript:`,
       ...mapped.map((tool) => `- ${POLICY_ACTIONS.get(tool.piName)}: ${tool.mcpName}`),
     );
   }
 
   lines.push(
     "",
-    "Use your own built-in tools when no Pi tool above covers the action, and for commands expected to run longer than two minutes (a bridged call is detached after 165s). Your web search and image generation stay native.",
+    `Use your own built-in tools when no ${host.name} tool above covers the action, and for commands expected to run longer than two minutes (a bridged call is detached after 165s). Your web search and image generation stay native.`,
   );
 
   return lines.join("\n");

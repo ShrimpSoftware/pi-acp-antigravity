@@ -1565,6 +1565,63 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("25b. On senpi a summary is kept off Antigravity even when the host session id is unreadable", async () => {
+    let promptCalls = 0;
+    const summaryModel = { provider: "openai", id: "gpt-x" };
+    const summaryStream = { kind: "delegated" };
+    const registry = {
+      find: (provider: string, id: string) =>
+        provider === summaryModel.provider && id === summaryModel.id ? summaryModel : undefined,
+      hasConfiguredAuth: () => true,
+      getAvailable: () => [summaryModel],
+      streamSimple: () => summaryStream,
+    };
+
+    const mock = new MockAgyAcpServer({
+      onPrompt: async ({ sendUpdate }) => {
+        promptCalls += 1;
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const manager = new BridgeSessionManager({
+      config: { ...defaultConfig(), compactionModel: "openai/gpt-x", toolBatchDebounceMs: 10 },
+      logger: new BridgeLogger({ debug: false }),
+      getModelRegistry: () => registry as never,
+      // What 0.2.1 hit in production: the extension could not read senpi's session id,
+      // so the id comparison was skipped and the summary passed as a turn.
+      getHostSessionId: () => undefined,
+      hostMarksMainTurns: true,
+      transportFactory: ({ handlers }) => ({
+        client: mock.createClient(handlers),
+        dispose: async () => undefined,
+      }),
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const ctx: Context = { messages: [{ role: "user", content: "summarize", timestamp: 1 }] };
+
+      // senpi's createSummaryRequestOptions: a fresh `uuidv7()` sessionId,
+      // `cacheRetention: "none"`, and no streamKind.
+      const summary = manager.stream(model, ctx, {
+        sessionId: "0194a1b2-fresh-summary-uuid",
+        cacheRetention: "none",
+      } as never);
+      expect(summary).toBe(summaryStream as never);
+      expect(promptCalls).toBe(0);
+
+      // The real turn carries streamKind "main" and still reaches Antigravity.
+      const real = await manager
+        .stream(model, ctx, { sessionId: "pi-session-1", streamKind: "main" } as never)
+        .result();
+      expect(real.stopReason).toBe("stop");
+      expect(promptCalls).toBe(1);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("26. An orphaned Antigravity turn is cancelled when Pi's run ends", async () => {
     const turnReleased = deferred<void>();
     let cancelled = false;
@@ -1698,6 +1755,74 @@ describe("Bridge end-to-end integration flows", () => {
       }
       expect(resumed).toEqual([]);
       expect(mock.receivedMethods.some((m) => m.method === "session/new")).toBe(true);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("29. A fresh session gets the ulw directive a reminder refers to, once", async () => {
+    const prompts: string[] = [];
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      prompts.push(JSON.stringify(params.prompt));
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    const directive =
+      "<ultrawork-mode>\n**MANDATORY**: First line MUST be ULTRAWORK MODE ENABLED!\n</ultrawork-mode>";
+    const reminder =
+      "<omo-ultrawork-reminder>ultrawork mode is already armed for this session - the ultrawork directive above remains binding; re-read it and continue.</omo-ultrawork-reminder>";
+
+    try {
+      // The directive was armed earlier (another model, or before a fork); this
+      // Antigravity session starts with none of that history.
+      const messages: Message[] = [
+        { role: "user", content: `continue the migration ulw\n${directive}`, timestamp: 1 },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "ULTRAWORK MODE ENABLED!" }],
+          stopReason: "stop",
+          timestamp: 2,
+        } as unknown as Message,
+        { role: "user", content: `is ultrawork on?\n${reminder}`, timestamp: 3 },
+      ];
+
+      const first = await drivePiTurn({ manager, sessionId: "s-carry", messages });
+      expect(first.finalMessage.stopReason).toBe("stop");
+      expect(prompts[0]).toContain("<pi-carried-directive>");
+      expect(prompts[0]).toContain("ULTRAWORK MODE ENABLED");
+
+      // Same session, next turn: Antigravity already has it, so it is not repeated.
+      messages.push({ role: "user", content: `next step\n${reminder}`, timestamp: 4 });
+      await drivePiTurn({ manager, sessionId: "s-carry", messages });
+      expect(prompts[1]).not.toContain("<pi-carried-directive>");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("29b. A directive arriving in this turn is not duplicated as a carried copy", async () => {
+    const prompts: string[] = [];
+    const { manager } = createHarness(async ({ params, sendUpdate }) => {
+      prompts.push(JSON.stringify(params.prompt));
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      await drivePiTurn({
+        manager,
+        sessionId: "s-first-arm",
+        messages: [
+          {
+            role: "user",
+            content: "go ulw\n<ultrawork-mode>\nMANDATORY first line\n</ultrawork-mode>",
+            timestamp: 1,
+          },
+        ],
+      });
+      expect(prompts[0]).toContain("<ultrawork-mode>");
+      expect(prompts[0]).not.toContain("<pi-carried-directive>");
     } finally {
       await manager.shutdown();
     }
