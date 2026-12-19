@@ -24,7 +24,8 @@ import type { BridgeLogger } from "../diagnostics/logger.js";
 import {
   buildToolPolicyAppend,
   classifyHybridTools,
-  PI_MODE_MCP_INSTRUCTIONS,
+  hasBackgroundShell,
+  piModeMcpInstructions,
   type ClassifiedBridgeCatalog,
 } from "../mcp/classifier.js";
 import { HybridMcpServer } from "../mcp/server.js";
@@ -892,7 +893,7 @@ export class BridgeSessionManager {
         progressIntervalMs: this.activeConfig.mcpProgressIntervalMs,
         logger: this.options.logger,
         ...(this.activeConfig.toolMode === "pi"
-          ? { instructions: PI_MODE_MCP_INSTRUCTIONS }
+          ? { instructions: piModeMcpInstructions(hasBackgroundShell(params.classified.bridged)) }
           : {}),
         onToolCall: (invocation) => {
           if (!coordinatorRef) {

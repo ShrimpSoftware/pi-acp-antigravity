@@ -2,6 +2,12 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.7] - 2026-12-20
+
+### Fixed
+- **A turn waiting on its native subagents is no longer killed after 90 seconds.** agy reports `invoke_subagent` as completed as soon as the subagent starts, and the main agent then waits for it without any output. With no tool open, the watchdog used its 90s idle window and cancelled the turn - stopping the subagents and failing with "Antigravity ACP turn produced no output for 90s". All six such timeouts in one evening's session were turns with live subagents. Once a turn starts native subagents (`invoke_subagent`, `manage_subagents`, `send_message`), it now counts as busy until it ends: silence is reported every `watchdogBusyMs`, and the turn is cancelled only after 2h of total silence or if the worker exits.
+- **Builds and device installs no longer run in Antigravity's sandboxed shell.** The tool policy and `pi_bash`'s description sent every command expected to take over two minutes to Antigravity's own shell, to stay clear of the 165s limit on a bridged call. That shell runs inside Antigravity's sandbox, so an `xcrun devicectl` install to a physical phone could hang until stopped, while the same command through Pi's shell finished at once. When the bridged `bash` can run a command in the background (omo's has `run_in_background`, and detaches a call still running after about a minute), the policy, the tool description and the MCP instructions now send builds, test suites and device installs to `pi_bash` in the background: Antigravity carries on or ends its turn, and the completion notice - delivered like any other mid-turn message - wakes it with the result, with no polling. When `bash` is not bridged or cannot background a command, the previous advice is kept.
+
 ## [0.2.6] - 2026-12-19
 
 ### Fixed

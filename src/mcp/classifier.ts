@@ -65,9 +65,32 @@ const PI_MODE_TOOL_NOTES: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
+/**
+ * The `bash` note when the host's shell can background a command (omo's can: a call
+ * running past about a minute detaches and returns a session id, and completion is
+ * delivered to the session as a message). Long jobs then belong in the user's shell
+ * too, instead of Antigravity's sandboxed one, which cannot reach their devices.
+ */
+const BACKGROUND_SHELL_NOTE =
+  "Preferred in this workspace over the built-in shell for every command, including builds, test suites, device installs and other long jobs: it runs on the user's machine in their Pi session, under their permission rules. A call still running after about a minute returns a session id and keeps running; pass run_in_background: true to get the id at once. When the command finishes, its result is delivered to you as a message, so carry on with other work or end your turn instead of waiting or polling. Read progress with the bash_output tool only if you need it now.";
+
+function supportsBackground(schema: unknown): boolean {
+  const properties = (schema as { properties?: unknown } | undefined)?.properties;
+  return typeof properties === "object" && properties !== null && "run_in_background" in properties;
+}
+
+/** The bridged `bash` can background long commands, so they need not leave the user's shell. */
+export function hasBackgroundShell(bridged: readonly ProjectedBridgeTool[]): boolean {
+  return bridged.some((tool) => tool.piName === "bash" && supportsBackground(tool.inputSchema));
+}
+
 /** MCP `initialize.instructions` sent in `pi` mode. */
-export const PI_MODE_MCP_INSTRUCTIONS =
-  `These are the user's native Pi tools. Always prefer calling them with call_mcp_tool(ServerName="${MCP_BRIDGE_SERVER_NAME}") for reading, writing and editing files, running ordinary shell commands, searching, and spawning subagents: they execute inside the user's Pi session, honor their permission rules, and render native diffs. Your own built-in tools stay available - use them when no bridged equivalent exists, and for long-running background commands, which a bridged call cannot hold open.`;
+export function piModeMcpInstructions(backgroundShell: boolean): string {
+  const fallback = backgroundShell
+    ? "Your own built-in tools stay available - use them when no bridged equivalent exists."
+    : "Your own built-in tools stay available - use them when no bridged equivalent exists, and for long-running background commands, which a bridged call cannot hold open.";
+  return `These are the user's native Pi tools. Always prefer calling them with call_mcp_tool(ServerName="${MCP_BRIDGE_SERVER_NAME}") for reading, writing and editing files, running shell commands, searching, and spawning subagents: they execute inside the user's Pi session, honor their permission rules, and render native diffs. ${fallback}`;
+}
 
 const POLICY_ACTIONS: ReadonlyMap<string, string> = new Map([
   ["read", "read a file"],
@@ -177,10 +200,20 @@ export function buildToolPolicyAppend(
     );
   }
 
-  lines.push(
-    "",
-    `Use your own built-in tools when no ${host.name} tool above covers the action, and for commands expected to run longer than two minutes (a bridged call is detached after 165s). Your web search and image generation stay native.`,
-  );
+  const shell = bridged.find((tool) => tool.piName === "bash");
+  if (shell && hasBackgroundShell(bridged)) {
+    lines.push(
+      "",
+      `Run long commands - builds, test suites, device installs - with ${shell.mcpName} too, not your built-in shell, which is sandboxed: pass run_in_background: true, then carry on or end your turn. The result is delivered to you as a message when the command finishes, so do not wait or poll for it.`,
+      "",
+      `Use your own built-in tools only when no ${host.name} tool above covers the action. Your web search and image generation stay native.`,
+    );
+  } else {
+    lines.push(
+      "",
+      `Use your own built-in tools when no ${host.name} tool above covers the action, and for commands expected to run longer than two minutes (a bridged call is detached after 165s). Your web search and image generation stay native.`,
+    );
+  }
 
   return lines.join("\n");
 }
@@ -284,7 +317,12 @@ export function classifyHybridTools(
     }
 
     const baseDescription = tool.description || `Pi tool: ${tool.name}`;
-    const note = mode === "pi" ? PI_MODE_TOOL_NOTES.get(tool.name) : undefined;
+    const note =
+      mode !== "pi"
+        ? undefined
+        : tool.name === "bash" && supportsBackground(projected.schema)
+          ? BACKGROUND_SHELL_NOTE
+          : PI_MODE_TOOL_NOTES.get(tool.name);
 
     bridged.push({
       mcpName,

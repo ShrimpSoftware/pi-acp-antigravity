@@ -169,6 +169,12 @@ export class TurnCoordinator {
   private sliceToolCalls: ToolCallOutboxItem[] = [];
   /** Set while the host compacts mid-run; releases the watchdog hold taken for the pause. */
   private compactionPause?: () => void;
+  /**
+   * Taken once the turn starts native agy subagents. agy reports `invoke_subagent` as
+   * completed when the subagent starts, and the main agent then waits for it in
+   * silence, so without this the idle window would cancel the turn and the subagents.
+   */
+  private subagentHold?: () => void;
   private promptEpoch = 0;
   private acpSessionId: string;
 
@@ -359,6 +365,13 @@ export class TurnCoordinator {
           update,
           () => `agy_tc_${crypto.randomUUID().slice(0, 12)}`,
         );
+
+        if (
+          !this.subagentHold &&
+          (record.toolName === "agy_subagent" || update.name === "send_message")
+        ) {
+          this.subagentHold = this.watchdog?.hold();
+        }
 
         // Track subagent / background task activity in the widget controller
         if (record.toolName === "agy_subagent") {
@@ -973,5 +986,6 @@ export class TurnCoordinator {
   private disposeWatchdog(): void {
     this.watchdog?.dispose();
     this.watchdog = undefined;
+    this.subagentHold = undefined;
   }
 }

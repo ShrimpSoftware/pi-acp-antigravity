@@ -274,6 +274,8 @@ export interface AcpToolCallUpdatePayload {
   sessionUpdate: "tool_call" | "tool_call_update";
   toolCallId: string;
   title?: string;
+  /** agy's own tool name, e.g. `invoke_subagent` or `send_message`. */
+  name?: string;
   kind?: string;
   status?: AcpToolStatus | string;
   locations?: AcpToolLocation[];
