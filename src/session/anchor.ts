@@ -64,18 +64,6 @@ const EPHEMERAL_TAG_FAMILIES: ReadonlyArray<{ open: RegExp; close: RegExp }> = [
   },
 ];
 
-/**
- * Purely informational notes the harness delivers in the background. omo's memory
- * advisor (kibitzer) sends `<recalled-memory>` and says itself that "your current task
- * stands". Unlike a loop guard or reminder, such a note must never interrupt a turn.
- */
-const BACKGROUND_NOTE_FAMILIES: ReadonlyArray<{ open: RegExp; close: RegExp }> = [
-  {
-    open: new RegExp(`<recalled-memory(?:\\s[^>]{0,${ATTRIBUTE_SCAN_CAP}})?>`, "gi"),
-    close: /<\/recalled-memory>/gi,
-  },
-];
-
 interface TagMatch {
   start: number;
   end: number;
@@ -117,28 +105,12 @@ function stripTagFamily(text: string, open: RegExp, close: RegExp): string {
   return out;
 }
 
-function stripTagFamilies(
-  text: string,
-  families: ReadonlyArray<{ open: RegExp; close: RegExp }>,
-): string {
+function stripEphemeralContextTags(text: string): string {
   let stripped = text;
-  for (const family of families) {
+  for (const family of EPHEMERAL_TAG_FAMILIES) {
     stripped = stripTagFamily(stripped, family.open, family.close);
   }
   return stripped.trim();
-}
-
-function stripEphemeralContextTags(text: string): string {
-  return stripTagFamilies(text, EPHEMERAL_TAG_FAMILIES);
-}
-
-/**
- * True when text is nothing but background notes. Mid-turn steering cancels the ACP
- * turn (the protocol cannot add to a running one), so only text that should interrupt
- * - the user typing, a loop guard, a reminder - may steer; a background note waits.
- */
-export function isBackgroundNoteText(text: string): boolean {
-  return text.trim().length > 0 && stripTagFamilies(text, BACKGROUND_NOTE_FAMILIES).length === 0;
 }
 
 /**

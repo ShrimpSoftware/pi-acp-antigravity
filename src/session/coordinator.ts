@@ -106,6 +106,18 @@ function mapToolResultToMcp(
   };
 }
 
+/** Text-only by construction: see `takesQueuedNotes`. */
+function formatQueuedNotes(notes: readonly AcpContentBlock[]): string {
+  const texts = notes.map((block) => (block.type === "text" ? block.text : "")).filter(Boolean);
+  return [
+    "<pi-queued-messages>",
+    "These messages arrived in the user's session while you were working. They are not part of this tool's output. Read them now and act on them as you would on a message from the user.",
+    "",
+    texts.join("\n\n"),
+    "</pi-queued-messages>",
+  ].join("\n");
+}
+
 /**
  * Single-owner turn coordinator bridging Pi's slice-driven `streamSimple` loop to
  * Antigravity's continuous-turn ACP `session/prompt` stream.
@@ -136,8 +148,13 @@ export class TurnCoordinator {
   private sliceNumber = 0;
   private contextUsed = 0;
   private aborted = false;
-  private steeringInFlight = false;
-  private activePromptPromise?: Promise<void>;
+  private disposed = false;
+  /**
+   * User content that arrived while the ACP turn was running. ACP cannot add a message
+   * to a running turn, and cancelling it would also stop every native agy subagent, so
+   * these wait for the main agent's next Pi tool result, or for the turn to end.
+   */
+  private readonly queuedNotes: AcpContentBlock[] = [];
   private promptEpoch = 0;
   private acpSessionId: string;
 
@@ -194,13 +211,20 @@ export class TurnCoordinator {
   ): void {
     // Every startTurn begins a new prompt generation, including calls that
     // return early below: the previous turn's in-flight prompt must be
-    // invalidated even when this call never reaches ACP (e.g. Escape landed
-    // during the mid-steering settle window).
+    // invalidated even when this call never reaches ACP.
     const epoch = ++this.promptEpoch;
     // A turn that never starts must leave no continuation state behind: stale
     // buffered output would otherwise make the next Pi stream a phantom
     // continueSlice that never reaches ACP.
     this.outbox.length = 0;
+    if (this.activeWriter && !this.activeWriter.isFinished) {
+      this.activeWriter.fail(new BridgeError("aborted", "Superseded by a new turn"), true);
+      this.detachWriter();
+    }
+    if (this.disposed) {
+      writer.fail(new BridgeError("aborted", "Session closed"), true);
+      return;
+    }
     if (signal?.aborted) {
       writer.fail(new BridgeError("aborted", "Request aborted before starting turn"), true);
       return;
@@ -223,8 +247,9 @@ export class TurnCoordinator {
     this.startWatchdog();
     this.options.tasksWidget?.setWorkingMessage("Antigravity thinking...");
 
-    const promptPromise = this.runAcpPrompt(promptBlocks, epoch);
-    this.activePromptPromise = promptPromise;
+    // Messages queued on a turn that was aborted or failed before delivering them.
+    const leftover = this.queuedNotes.splice(0);
+    void this.runAcpPrompt([...leftover, ...promptBlocks], epoch);
   }
 
   /**
@@ -243,14 +268,19 @@ export class TurnCoordinator {
       return;
     }
 
-    // 1. Deliver Pi's tool results to any parked Hybrid MCP promises first
-    this.resolveParkedMcpResults(toolResults);
-
-    // 2. Handle live user steering mid-turn
-    if (steeringBlocks.length > 0 && this.turnActive) {
-      void this.handleMidTurnSteering(writer, steeringBlocks as AcpContentBlock[], signal);
-      return;
+    // 1. Queue mid-turn user content first, so a message that arrives together with a
+    //    tool result can ride on that very result.
+    if (steeringBlocks.length > 0) {
+      this.queuedNotes.push(...steeringBlocks);
+      this.options.logger?.info(
+        "turn.message_queued",
+        "Queued a message that arrived mid-turn for the main agent's next tool result",
+        { queued: this.queuedNotes.length },
+      );
     }
+
+    // 2. Deliver Pi's tool results to any parked Hybrid MCP promises
+    this.resolveParkedMcpResults(toolResults);
 
     // 3. Normal continuation: attach the new Pi writer and immediately drain buffered Outbox
     this.sliceNumber += 1;
@@ -374,7 +404,7 @@ export class TurnCoordinator {
    * EVEN IF the previous slice already closed! Zero dropped parallel siblings.
    */
   handleMcpToolCall(invocation: McpToolInvocation): Promise<McpCallToolResult> {
-    if (!this.turnActive || this.aborted || this.steeringInFlight) {
+    if (!this.turnActive || this.aborted) {
       return Promise.resolve({
         content: [{ type: "text", text: "Turn is not active; cannot execute Pi tool." }],
         isError: true,
@@ -536,6 +566,7 @@ export class TurnCoordinator {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.abortActiveTurn("Session closed");
   }
 
@@ -549,7 +580,7 @@ export class TurnCoordinator {
       // A newer turn has already started: this stale (usually cancelled) prompt
       // must never touch the live turn's writer or turn state.
       if (epoch !== this.promptEpoch) return;
-      if (this.aborted || this.steeringInFlight) return;
+      if (this.aborted) return;
       // The watchdog (or the quota guard) may already have cancelled and settled this
       // turn; agy then answers the cancel, and settling twice poisons the next turn.
       if (!this.turnActive) return;
@@ -578,45 +609,12 @@ export class TurnCoordinator {
       this.finishTurnCleanly(reason, result.stopReason, usage);
     } catch (err) {
       if (epoch !== this.promptEpoch) return;
-      if (this.aborted || this.steeringInFlight) return;
+      if (this.aborted) return;
       if (!this.turnActive) return;
       const error = err instanceof Error ? err : new Error(String(err));
       const isAbort = error instanceof BridgeError && error.code === "aborted";
       this.finishTurnWithError(error, isAbort);
     }
-  }
-
-  private async handleMidTurnSteering(
-    writer: PiEventWriter,
-    steeringBlocks: AcpContentBlock[],
-    signal?: AbortSignal,
-  ): Promise<void> {
-    this.steeringInFlight = true;
-    this.clearBatchTimers();
-    this.disposeWatchdog();
-    this.rejectAllParkedMcp("Superseded by user steering input");
-    this.cancelAllPendingInteractions();
-    this.options.mirrorRegistry.settleAllOpen("failed", "Superseded by user steering");
-    this.options.tasksWidget?.settleOpenTasks("failed");
-    this.options.client.cancel({ sessionId: this.acpSessionId });
-
-    // Wait briefly for the cancelled prompt promise to settle before issuing the steering prompt
-    if (this.activePromptPromise) {
-      await Promise.race([
-        this.activePromptPromise.catch(() => undefined),
-        new Promise<void>((r) => setTimeout(r, 400).unref?.()),
-      ]);
-    }
-
-    this.steeringInFlight = false;
-    this.turnActive = false;
-    if (this.turnEpoch !== undefined && this.options.mcpServer) {
-      this.options.mcpServer.endTurnEpoch(this.turnEpoch);
-      this.turnEpoch = undefined;
-    }
-
-    // Start the steered turn seamlessly on the same warm ACP session
-    this.startTurn(writer, steeringBlocks, signal);
   }
 
   private triggerQuotaKillSwitch(detectedReason: string): void {
@@ -638,6 +636,19 @@ export class TurnCoordinator {
     rawStopReason: string | undefined,
     usage: AcpTurnUsage | undefined,
   ): void {
+    // Messages that never reached the main agent: Pi already has them in history and
+    // will not ask again, so the same Pi run continues with them as a follow-up prompt.
+    if (this.queuedNotes.length > 0) {
+      const notes = this.queuedNotes.splice(0);
+      this.options.logger?.info(
+        "turn.messages_followup",
+        "The turn ended before the main agent's next tool result; sending queued messages as a follow-up prompt",
+        { count: notes.length },
+      );
+      this.watchdog?.noteActivity();
+      void this.runAcpPrompt(notes, ++this.promptEpoch);
+      return;
+    }
     this.disposeWatchdog();
     if (this.turnEpoch !== undefined && this.options.mcpServer) {
       this.options.mcpServer.endTurnEpoch(this.turnEpoch);
@@ -668,6 +679,9 @@ export class TurnCoordinator {
     }
     this.turnActive = false;
     this.options.tasksWidget?.clearTurnPlan();
+    // Drop any queued tool_call/text items from the dead turn so a subsequent
+    // continueSlice cannot execute rejected MCP tools or orphaned mirror calls.
+    this.outbox.length = 0;
 
     this.enqueue({ kind: "terminal_error", error, aborted });
   }
@@ -807,8 +821,30 @@ export class TurnCoordinator {
       const parked = this.parkedMcp.get(tr.toolCallId);
       if (!parked) continue;
       this.parkedMcp.delete(tr.toolCallId);
-      parked.resolve(mapToolResultToMcp(tr, this.maxMcpResultBytes));
+      const result = mapToolResultToMcp(tr, this.maxMcpResultBytes);
+      if (this.takesQueuedNotes(parked.invocation)) {
+        const notes = this.queuedNotes.splice(0);
+        result.content = [...result.content, { type: "text", text: formatQueuedNotes(notes) }];
+        this.options.logger?.info(
+          "turn.messages_delivered",
+          `Delivered ${notes.length} queued message(s) with the main agent's ${parked.invocation.piName} result`,
+        );
+      }
+      parked.resolve(result);
     }
+  }
+
+  /**
+   * Only the main agent receives queued messages: a native agy subagent's MCP calls
+   * carry their own conversation id. Images cannot ride in a tool result, so a queue
+   * holding one waits for the follow-up prompt instead.
+   */
+  private takesQueuedNotes(invocation: McpToolInvocation): boolean {
+    if (this.queuedNotes.length === 0) return false;
+    if (invocation.conversationId !== undefined && invocation.conversationId !== this.acpSessionId) {
+      return false;
+    }
+    return this.queuedNotes.every((block) => block.type === "text");
   }
 
   private rejectAllParkedMcp(reason: string): void {

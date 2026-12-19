@@ -2,6 +2,18 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.5] - 2026-12-19
+
+### Fixed
+- **Nothing that arrives mid-turn cancels the turn any more.** 0.2.4 only held back omo's memory notes; task-completion notices (plain text) and background-shell notices (`<system-reminder>`) still counted as steering, and each one cancelled the Antigravity turn, stopping every native `agy` subagent it had started. Recognising these by their text cannot work: Pi turns every harness message into a plain user message before the provider sees it. The rule now matches how Pi treats any other model, where a message sent mid-turn is read at the next tool step: queued content rides on the main agent's next Pi tool result, inside a `<pi-queued-messages>` block, and if the turn ends first it goes out as a follow-up prompt in the same Pi run, since Pi will not ask again for a message it already has. Calls from a native `agy` subagent are recognised by their own `antigravity.google/conversation_id` and never receive it, and content with an image waits for the follow-up prompt. This covers text you type too; Escape still stops a turn at once, and messages queued on a turn that is stopped are sent with the next prompt. The mid-turn cancel-and-restart path is gone.
+- **A failed turn can no longer run its queued tool calls later.** When a turn ended with an error, MCP tool calls still waiting in the outbox survived it, and a later continuation could execute calls whose requests had already been rejected.
+- **A closed session can no longer start a turn.** Closing a session while its turn was settling could still send a prompt afterwards, leaving a turn nobody owned.
+- **Concurrent requests for one session share a single Antigravity worker.** Two streams arriving together for the same session could each spawn a worker; the second now waits for the first.
+- **Standing context is re-sent after an early failure.** A turn that failed before its result was recorded could mark the context as delivered, so the next turn went out without it. What a turn carries is now committed only when that turn lands.
+- **One caller giving up no longer aborts a shared quota check for everyone.** Concurrent `/agy usage` and status reads share one fetch; aborting one of them used to abort the fetch for all.
+- **A finished tool card no longer flips back to running** when a late progress update arrives after its final status.
+- **The stall watchdog can no longer run two timers at once**, which could report a stall twice or cancel a healthy turn.
+
 ## [0.2.4] - 2026-12-19
 
 ### Fixed

@@ -66,6 +66,10 @@ export class PromptWatchdog {
 
   private schedule(): void {
     if (this.disposed || this.fired) return;
+    if (this.timer !== undefined) {
+      this.timers.clearTimeout(this.timer);
+      this.timer = undefined;
+    }
     const busy = this.isBusy;
     const windowMs = busy ? this.busyMs : this.idleMs;
     this.timer = this.timers.setTimeout(() => {
@@ -75,7 +79,9 @@ export class PromptWatchdog {
       if (busy && silentMs < BUSY_CEILING_MS) {
         this.busyWindowsElapsed += 1;
         this.onBusyStall?.({ silentMs });
-        this.schedule();
+        if (this.timer === undefined) {
+          this.schedule();
+        }
         return;
       }
       this.fired = true;

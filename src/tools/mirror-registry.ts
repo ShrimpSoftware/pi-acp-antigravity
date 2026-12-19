@@ -135,7 +135,7 @@ export class MirrorRegistry {
       ...Object.fromEntries(Object.entries(updatedArgs).filter(([, v]) => v !== undefined)),
       acpToolCallId: existing.acpToolCallId,
     };
-    if (payload.status !== undefined) {
+    if (payload.status !== undefined && !isTerminal(existing.status)) {
       existing.status = nextStatus;
     }
     if (extracted.text.length > 0) {

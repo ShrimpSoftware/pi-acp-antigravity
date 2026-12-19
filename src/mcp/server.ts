@@ -25,6 +25,11 @@ export interface McpToolInvocation {
   readonly arguments: Record<string, unknown>;
   readonly epoch: number;
   readonly signal: AbortSignal;
+  /**
+   * `_meta["antigravity.google/conversation_id"]`: the conversation that made the call.
+   * A native agy subagent has its own, distinct from the ACP session it was started in.
+   */
+  readonly conversationId?: string;
 }
 
 export interface HybridMcpServerOptions {
@@ -410,6 +415,7 @@ export class HybridMcpServer {
     const callId = `mcp_${crypto.randomUUID()}`;
 
     try {
+      const conversationId = meta?.["antigravity.google/conversation_id"];
       const invocationPromise = this.options.onToolCall({
         callId,
         mcpName: tool.mcpName,
@@ -417,6 +423,7 @@ export class HybridMcpServer {
         arguments: args,
         epoch,
         signal: abortController.signal,
+        ...(typeof conversationId === "string" && conversationId ? { conversationId } : {}),
       });
 
       const preDetachPromise = new Promise<McpCallToolResult>((resolve) => {

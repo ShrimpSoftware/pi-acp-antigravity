@@ -138,21 +138,52 @@ export class QuotaCache {
   ) {}
 
   async get(options: { force?: boolean; signal?: AbortSignal } = {}): Promise<QuotaSnapshot> {
+    const signal = options.signal;
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
     if (!options.force && this.cached && Date.now() - this.cached.fetchedAt < this.ttlMs) {
       return this.cached;
     }
     if (!this.inflight) {
-      this.inflight = this.fetcher(this.agyBin, options.signal)
+      const pending = this.fetcher(this.agyBin)
         .then((raw) => {
           const parsed = parseAgyUsageJson(raw);
           this.cached = parsed;
           return parsed;
         })
         .finally(() => {
-          this.inflight = undefined;
+          if (this.inflight === pending) {
+            this.inflight = undefined;
+          }
         });
+      pending.catch(() => undefined);
+      this.inflight = pending;
     }
-    return this.inflight;
+    const inflight = this.inflight;
+    if (!signal) {
+      return inflight;
+    }
+    return new Promise<QuotaSnapshot>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      inflight.then(
+        (snapshot) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(snapshot);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
   }
 
   peek(): QuotaSnapshot | undefined {

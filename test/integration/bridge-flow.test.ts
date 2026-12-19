@@ -687,13 +687,20 @@ describe("Bridge end-to-end integration flows", () => {
       await abortMgr.shutdown();
     }
 
-    // 14b: Mid-turn live steering cancels active turn and starts steered prompt on same warm session
+    // 14b: A message typed mid-turn never cancels the turn. ACP cannot add to a running
+    // turn, so it waits; when the turn ends first, it goes out as a follow-up prompt
+    // in the same Pi run.
     let promptCalls = 0;
+    let cancelled = false;
     const toolDispatched = deferred<void>();
+    const releaseFirst = deferred<void>();
     const { manager: steerMgr } = createHarness(
       async ({ params, sendUpdate, signal }) => {
         promptCalls += 1;
         if (promptCalls === 1) {
+          signal.addEventListener("abort", () => {
+            cancelled = true;
+          });
           sendUpdate({
             sessionUpdate: "tool_call",
             toolCallId: "steer-tc-1",
@@ -702,8 +709,9 @@ describe("Bridge end-to-end integration flows", () => {
             status: "in_progress",
           });
           toolDispatched.resolve();
-          await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }));
-          return { stopReason: "cancelled" };
+          await releaseFirst.promise;
+          sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first done. " } });
+          return { stopReason: "end_turn" };
         }
         const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
         sendUpdate({
@@ -724,16 +732,19 @@ describe("Bridge end-to-end integration flows", () => {
       expect(slice1.stopReason).toBe("toolUse");
       messages.push(slice1);
 
-      // Inject steering user message while tool turn is active!
       messages.push({ role: "user", content: "Stop that and do X instead", timestamp: 2 });
       const s2 = steerMgr.stream(model, { messages: [...messages] }, { sessionId: "s-steer" });
+      releaseFirst.resolve();
       const finalSteered = await s2.result();
+
+      expect(cancelled).toBe(false);
+      expect(promptCalls).toBe(2);
       expect(finalSteered.stopReason).toBe("stop");
       const finalText = finalSteered.content
         .filter((b) => b.type === "text")
         .map((b) => (b.type === "text" ? b.text : ""))
         .join("");
-      expect(finalText).toBe("Steered reply for: Stop that and do X instead");
+      expect(finalText).toBe("first done. Steered reply for: Stop that and do X instead");
     } finally {
       await steerMgr.shutdown();
     }
@@ -783,9 +794,12 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
-  test("16. Ephemeral context-hook wrappers & transient loop-guard steering do not trigger false session_diverged", async () => {
+  test("16. Ephemeral context-hook wrappers & a queued loop-guard reminder do not trigger false session_diverged", async () => {
     let savedAnchor: SessionAnchor | undefined;
     let promptNum = 0;
+    let loopGuardCancelledTurn = false;
+    let followUpPrompt = "";
+    const loopGuardQueued = deferred<void>();
     const { manager } = createHarness(
       async ({ params, sendUpdate, signal }) => {
         promptNum += 1;
@@ -804,14 +818,16 @@ describe("Bridge end-to-end integration flows", () => {
             status: "completed",
             content: [{ type: "content", content: { type: "text", text: "ok" } }],
           });
-          // Hold the turn open until the loop-guard steer cancels it (the
-          // deterministic signal that the steering path actually fired).
-          await new Promise<void>((r) => {
-            signal.addEventListener("abort", () => r(), { once: true });
+          // Hold the turn open until the loop guard has been queued, then finish:
+          // the queued guard goes out as the follow-up prompt, without a cancel.
+          signal.addEventListener("abort", () => {
+            loopGuardCancelledTurn = true;
           });
-          return { stopReason: "cancelled" };
+          await loopGuardQueued.promise;
+          return { stopReason: "end_turn" };
         }
         const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+        if (promptNum === 2) followUpPrompt = text;
         sendUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: `Reply #${promptNum}: ${text.slice(0, 30)}` },
@@ -843,6 +859,15 @@ describe("Bridge end-to-end integration flows", () => {
 
       // During Turn 1's tool slice, omo-senpi injects a LOOP GUARD steer reminder
       let injectedLoopGuard = false;
+      // manager.stream queues mid-turn content synchronously, so the turn may finish
+      // as soon as the continuation that carries the loop guard has been issued.
+      const issueStream = manager.stream.bind(manager);
+      manager.stream = ((...args: Parameters<typeof manager.stream>) => {
+        const issued = issueStream(...args);
+        if (injectedLoopGuard) loopGuardQueued.resolve();
+        return issued;
+      }) as typeof manager.stream;
+
       const t1 = await drivePiTurn({
         manager,
         sessionId: "s-omo-context",
@@ -860,6 +885,8 @@ describe("Bridge end-to-end integration flows", () => {
         },
       });
       expect(t1.finalMessage.stopReason).toBe("stop");
+      expect(loopGuardCancelledTurn).toBe(false);
+      expect(followUpPrompt).toContain("LOOP GUARD");
       expect(savedAnchor?.lastResponseId).toBe(t1.finalMessage.responseId);
 
       // Turn 2: omo-senpi's context hook strips Turn 1's ephemeral XML wrappers, drops the
@@ -1017,16 +1044,16 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
-  test("19. Escape during the mid-steering settle window cannot poison the next turn", async () => {
+  test("19. Escape with a message queued: the message reaches the next prompt and no stale text is replayed", async () => {
     let promptCalls = 0;
+    const prompts: string[] = [];
     const firstToolDispatched = deferred<void>();
     const staleTextGoAhead = deferred<void>();
-    const steeringCancelArrived = deferred<void>();
-    const allowCancelledSettle = deferred<void>();
     const { manager } = createHarness(async ({ params, sendUpdate, signal }) => {
       promptCalls += 1;
-      const call = promptCalls;
-      if (call === 1) {
+      const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
+      prompts.push(text);
+      if (promptCalls === 1) {
         sendUpdate({
           sessionUpdate: "tool_call",
           toolCallId: "esc-tc-1",
@@ -1035,25 +1062,17 @@ describe("Bridge end-to-end integration flows", () => {
           status: "in_progress",
         });
         firstToolDispatched.resolve();
-        // Stream more text only after slice 1 closed, so it lands in the outbox
-        // with no attached writer - the exact state Escape+steering must clear.
+        // Text that lands in the outbox after slice 1 closed: Escape must drop it.
         await staleTextGoAhead.promise;
         sendUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "STALE-TURN1-TEXT" },
         });
-        // The steering cancel may already have fired while we waited for the
-        // go-ahead; AbortSignal does not replay past events to late listeners.
         if (!signal.aborted) {
           await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }));
         }
-        // Hold the cancelled settlement open so the test controls when the
-        // superseded prompt's completion runs.
-        steeringCancelArrived.resolve();
-        await allowCancelledSettle.promise;
         return { stopReason: "cancelled" };
       }
-      const text = params.prompt.map((b) => (b.type === "text" ? b.text : "")).join("");
       sendUpdate({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: `Reply: ${text}` },
@@ -1071,31 +1090,15 @@ describe("Bridge end-to-end integration flows", () => {
       messages.push(slice1);
       staleTextGoAhead.resolve();
 
-      // Steering message arrives while the turn is active.
+      // A message arrives mid-turn and is queued; then the user presses Escape.
       messages.push({ role: "user", content: "Stop and do X", timestamp: 2 });
       const ac2 = new AbortController();
-      const s2 = manager.stream(
-        model,
-        { messages: [...messages] },
-        { sessionId: "s-esc", signal: ac2.signal },
-      );
-
-      // The steering flow cancels the active turn; press Escape while the
-      // cancelled prompt is still settling.
-      await steeringCancelArrived.promise;
+      const s2 = manager.stream(model, { messages: [...messages] }, { sessionId: "s-esc", signal: ac2.signal });
       ac2.abort();
-      const steered = await s2.result();
-      expect(steered.stopReason).toBe("aborted");
-      // Only NOW let the superseded prompt settle, and let its completion run
-      // BEFORE the next user turn starts: the prompt-epoch guard alone must
-      // drop it (steeringInFlight is already false and no new turn has bumped
-      // the epoch yet).
-      allowCancelledSettle.resolve();
-      await new Promise<void>((r) => setTimeout(r, 50));
+      const escaped = await s2.result();
+      expect(escaped.stopReason).toBe("aborted");
       expect(promptCalls).toBe(1);
 
-      // The next user turn must start a real turn: no stale outbox text replayed
-      // as a phantom continuation, and the prompt actually reaches ACP.
       messages.push({ role: "user", content: "Are you still there?", timestamp: 3 });
       const t3 = await drivePiTurn({ manager, sessionId: "s-esc", messages });
       expect(t3.finalMessage.stopReason).toBe("stop");
@@ -1104,14 +1107,16 @@ describe("Bridge end-to-end integration flows", () => {
         .filter((b) => b.type === "text")
         .map((b) => (b.type === "text" ? b.text : ""))
         .join("");
-      expect(t3Text).toContain("Are you still there?");
       expect(t3Text).not.toContain("STALE-TURN1-TEXT");
       expect(promptCalls).toBe(2);
+      // The queued message was never delivered, so it rides with the next prompt, first.
+      expect(prompts[1]).toContain("Stop and do X");
+      expect(prompts[1]).toContain("Are you still there?");
+      expect(prompts[1]!.indexOf("Stop and do X")).toBeLessThan(prompts[1]!.indexOf("Are you still there?"));
     } finally {
       await manager.shutdown();
     }
   });
-
   test("20. After native fork, subsequent turns run on the forked ACP session without false divergence", async () => {
     const promptSessionIds: string[] = [];
     const { manager } = createHarness(async ({ params, sendUpdate }) => {
@@ -1828,7 +1833,7 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
-  test("30. A memory note injected mid-turn waits for the next prompt instead of cancelling the turn", async () => {
+  test("30. A memory note injected mid-turn never cancels the turn and follows up when the turn ends", async () => {
     const prompts: string[] = [];
     const release = deferred<void>();
     let cancelled = false;
@@ -1876,19 +1881,23 @@ describe("Bridge end-to-end integration flows", () => {
       const second = await pending;
 
       expect(cancelled).toBe(false);
-      expect(prompts).toHaveLength(1);
+      // The note never met a main-agent tool result, so it went out as a follow-up
+      // prompt in the same Pi run: Pi will not ask again for a message it already has.
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("recalled-memory");
       const secondText = second.content
         .map((b) => (b.type === "text" ? b.text : ""))
         .join("");
       expect(secondText).toContain("wave done");
+      expect(secondText).toContain("next answer");
 
-      // The held note rides along with the user's next prompt.
+      // Delivered once: the user's next prompt does not repeat it.
       messages.push(second);
       messages.push({ role: "user", content: "what next", timestamp: 3 });
       await manager.stream(model, { messages: [...messages] }, { sessionId: "s-inject" }).result();
-      expect(prompts).toHaveLength(2);
-      expect(prompts[1]).toContain("recalled-memory");
-      expect(prompts[1]).toContain("what next");
+      expect(prompts).toHaveLength(3);
+      expect(prompts[2]).toContain("what next");
+      expect(prompts[2]).not.toContain("recalled-memory");
     } finally {
       await manager.shutdown();
     }

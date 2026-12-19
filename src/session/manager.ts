@@ -5,13 +5,11 @@ import {
   type Model,
   type SimpleStreamOptions,
   type Tool,
-  type UserMessage,
 } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "../tools/pi-compat.js";
 import { AcpClient, type AcpClientHandlers } from "../acp/client.js";
 import { buildAgyAcpArgs, spawnAgyAcpProcess, type ManagedAcpProcess } from "../acp/process.js";
 import type {
-  AcpContentBlock,
   AcpInitializeResult,
   AcpSessionStateResult,
   AcpTierInfo,
@@ -56,7 +54,6 @@ import {
   findLatestAcpSessionIdFromMessages,
   fingerprintMessages,
   highestTurnForAcpSession,
-  isBackgroundNoteText,
 } from "./anchor.js";
 import {
   delegateAuxiliaryStream,
@@ -94,21 +91,20 @@ export interface SessionBinding {
   mcpFingerprint: string;
   /** Fingerprint of the standing context blocks this ACP session has acknowledged. */
   contextFingerprint?: string;
-  /** Sent on the live turn; promoted to `contextFingerprint` only once that turn commits. */
-  pendingContextFingerprint?: string;
   /** Bridged-tool catalog the session's tool policy describes. */
   toolPolicyFingerprint?: string;
-  pendingToolPolicyFingerprint?: string;
   /** Fingerprints of directives (e.g. `<ultrawork-mode>`) this ACP session has received. */
   deliveredDirectives: Set<string>;
-  pendingDirectives?: string[];
-  /** Background notes (omo memory recalls) that arrived mid-turn, sent with the next prompt. */
-  deferredInjected: AcpContentBlock[];
-  pendingDeferredInjected?: AcpContentBlock[];
   lastActiveAt: number;
   anchor?: SessionAnchor;
   lastCatalog?: ClassifiedBridgeCatalog;
   dead: boolean;
+}
+
+interface PendingTurnDelivery {
+  contextFingerprint?: string;
+  toolPolicyFingerprint?: string;
+  directives?: string[];
 }
 
 export interface BridgeSessionManagerOptions {
@@ -165,6 +161,7 @@ function defaultTransportFactory(options: {
  */
 export class BridgeSessionManager {
   private readonly bindings = new Map<string, SessionBinding>();
+  private readonly pendingBindings = new Map<string, Promise<SessionBinding>>();
   private readonly contextWindowByModel = new Map<string, number>();
   private readonly transportFactory: AcpTransportFactory;
   private readonly quotaCache: QuotaCache;
@@ -173,6 +170,7 @@ export class BridgeSessionManager {
   private lastInitInfo?: AcpInitializeResult;
   private currentMode: AgyExecutionMode;
   private idleTimer?: ReturnType<typeof setInterval>;
+  private shuttingDown = false;
 
   private activeConfig: BridgeConfig;
 
@@ -509,10 +507,12 @@ export class BridgeSessionManager {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = undefined;
     }
+    await Promise.allSettled([...this.pendingBindings.values()]);
     await Promise.allSettled([...this.bindings.keys()].map((key) => this.dropBinding(key)));
   }
 
@@ -548,29 +548,8 @@ export class BridgeSessionManager {
     }
     if (canContinue && existing) {
       existing.lastActiveAt = Date.now();
-      let steeringBlocks =
+      const steeringBlocks =
         tail.trailingUsers.length > 0 ? mergeUserMessagesToAcpBlocks(tail.trailingUsers) : [];
-      if (steeringBlocks.length > 0 && existing.coordinator.isTurnActive) {
-        if (isBackgroundNotesOnly(tail.trailingUsers)) {
-          // Steering cancels the running ACP turn, which also stops every native agy
-          // subagent and resolves pending permissions as "denied". A background memory
-          // note is not a redirect, so it waits for the next prompt instead. Loop guards
-          // and reminders still steer: the model has to see those now.
-          existing.deferredInjected.push(...steeringBlocks);
-          steeringBlocks = [];
-          this.options.logger.info(
-            "turn.background_note_deferred",
-            "Held a background note that arrived mid-turn for the next prompt instead of cancelling the turn",
-            { sessionKey },
-          );
-        } else {
-          this.options.logger.warn(
-            "turn.steering_cancel",
-            "Mid-turn steering cancels the running Antigravity turn, including any native agy subagents it started",
-            { sessionKey },
-          );
-        }
-      }
       existing.coordinator.continueSlice(writer, tail.toolResults, steeringBlocks, signal);
       this.commitAnchorOnSliceFinish(existing, writer, [...context.messages]);
       return;
@@ -695,19 +674,14 @@ export class BridgeSessionManager {
         { sessionKey },
       );
     }
+    const pendingDelivery: PendingTurnDelivery = {};
     const deliveredThisTurn = [...forwardedDirectives, ...carried.map(fingerprintDirective)];
-    if (deliveredThisTurn.length > 0) binding.pendingDirectives = deliveredThisTurn;
-
-    if (binding.deferredInjected.length > 0) {
-      const held = binding.deferredInjected.splice(0);
-      promptBlocks.unshift(...held);
-      binding.pendingDeferredInjected = held;
-    }
+    if (deliveredThisTurn.length > 0) pendingDelivery.directives = deliveredThisTurn;
 
     const refreshedPolicy = this.pendingToolPolicy(binding, classified);
     if (refreshedPolicy) {
       promptBlocks.unshift({ type: "text", text: refreshedPolicy.text });
-      binding.pendingToolPolicyFingerprint = refreshedPolicy.fingerprint;
+      pendingDelivery.toolPolicyFingerprint = refreshedPolicy.fingerprint;
       this.options.logger.info(
         "turn.tool_policy_refresh",
         "Pi's bridged toolset changed; re-stating the tool policy for this session",
@@ -718,7 +692,7 @@ export class BridgeSessionManager {
     const standingContext = this.pendingStandingContext(binding, context);
     if (standingContext) {
       promptBlocks.unshift({ type: "text", text: standingContext.text });
-      binding.pendingContextFingerprint = standingContext.fingerprint;
+      pendingDelivery.contextFingerprint = standingContext.fingerprint;
       this.options.logger.info(
         "turn.context_blocks",
         `Delivered standing context (${standingContext.names.join(", ")}) to the ACP session`,
@@ -742,7 +716,7 @@ export class BridgeSessionManager {
     });
 
     binding.coordinator.startTurn(writer, promptBlocks, signal);
-    this.commitAnchorOnSliceFinish(binding, writer, [...context.messages]);
+    this.commitAnchorOnSliceFinish(binding, writer, [...context.messages], pendingDelivery);
   }
 
   /**
@@ -761,7 +735,6 @@ export class BridgeSessionManager {
     if (!this.activeConfig.toolPolicyPrompt) return undefined;
     if (binding.toolPolicyFingerprint === undefined) return undefined;
     if (binding.toolPolicyFingerprint === classified.fingerprint) return undefined;
-    if (binding.pendingToolPolicyFingerprint === classified.fingerprint) return undefined;
 
     const text = buildToolPolicyAppend(classified.bridged, this.activeConfig.toolMode);
     if (!text) return undefined;
@@ -783,7 +756,6 @@ export class BridgeSessionManager {
 
     const fingerprint = fingerprintContextBlocks(blocks);
     if (fingerprint === binding.contextFingerprint) return undefined;
-    if (fingerprint === binding.pendingContextFingerprint) return undefined;
 
     const text = formatContextBlocks(blocks);
     if (!text) return undefined;
@@ -795,31 +767,21 @@ export class BridgeSessionManager {
     binding: SessionBinding,
     writer: PiEventWriter,
     messagesSnapshot: Context["messages"],
+    pendingDelivery?: PendingTurnDelivery,
   ): void {
     void writer.stream.result().then((finalMsg) => {
       if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") {
-        // The turn never landed, so anything it carried must be sent again.
-        binding.pendingContextFingerprint = undefined;
-        binding.pendingToolPolicyFingerprint = undefined;
-        binding.pendingDirectives = undefined;
-        if (binding.pendingDeferredInjected) {
-          binding.deferredInjected.unshift(...binding.pendingDeferredInjected);
-          binding.pendingDeferredInjected = undefined;
-        }
+        // The turn never landed: nothing it carried counts as delivered.
         return;
       }
-      binding.pendingDeferredInjected = undefined;
-      if (binding.pendingDirectives) {
-        for (const fp of binding.pendingDirectives) binding.deliveredDirectives.add(fp);
-        binding.pendingDirectives = undefined;
+      if (pendingDelivery?.directives) {
+        for (const fp of pendingDelivery.directives) binding.deliveredDirectives.add(fp);
       }
-      if (binding.pendingContextFingerprint) {
-        binding.contextFingerprint = binding.pendingContextFingerprint;
-        binding.pendingContextFingerprint = undefined;
+      if (pendingDelivery?.contextFingerprint) {
+        binding.contextFingerprint = pendingDelivery.contextFingerprint;
       }
-      if (binding.pendingToolPolicyFingerprint) {
-        binding.toolPolicyFingerprint = binding.pendingToolPolicyFingerprint;
-        binding.pendingToolPolicyFingerprint = undefined;
+      if (pendingDelivery?.toolPolicyFingerprint) {
+        binding.toolPolicyFingerprint = pendingDelivery.toolPolicyFingerprint;
       }
       const committedMessages = [...messagesSnapshot, finalMsg];
       const anchor: SessionAnchor = {
@@ -857,19 +819,58 @@ export class BridgeSessionManager {
     initialTurnNumber?: number;
     signal?: AbortSignal;
   }): Promise<SessionBinding> {
-    const existing = this.bindings.get(params.key);
-    if (existing && !existing.dead && !existing.client.isClosed) {
-      // Keep loopback MCP tool catalog synced cleanly
-      if (existing.mcpServer && existing.mcpFingerprint !== params.classified.fingerprint) {
-        existing.mcpServer.setTools(params.classified.bridged);
-        existing.mcpFingerprint = params.classified.fingerprint;
+    while (true) {
+      if (this.shuttingDown) {
+        throw new BridgeError("aborted", "Bridge is shutting down");
       }
-      return existing;
-    }
+      if (params.signal?.aborted) {
+        throw new BridgeError("aborted", "Request aborted before binding session");
+      }
 
-    if (existing) {
-      await this.dropBinding(params.key);
+      const existing = this.bindings.get(params.key);
+      if (existing && !existing.dead && !existing.client.isClosed) {
+        // Keep loopback MCP tool catalog synced cleanly
+        if (existing.mcpServer && existing.mcpFingerprint !== params.classified.fingerprint) {
+          existing.mcpServer.setTools(params.classified.bridged);
+          existing.mcpFingerprint = params.classified.fingerprint;
+        }
+        return existing;
+      }
+
+      const inflight = this.pendingBindings.get(params.key);
+      if (inflight) {
+        try {
+          await inflight;
+        } catch {
+          // If the other caller failed or aborted, retry under our own signal.
+        }
+        continue;
+      }
+
+      if (existing) {
+        await this.dropBinding(params.key);
+      }
+
+      const pending = this.createBinding(params).finally(() => {
+        if (this.pendingBindings.get(params.key) === pending) {
+          this.pendingBindings.delete(params.key);
+        }
+      });
+      this.pendingBindings.set(params.key, pending);
+      return pending;
     }
+  }
+
+  private async createBinding(params: {
+    key: string;
+    cwd: string;
+    modelId: string;
+    thoughtLevel?: string;
+    classified: ClassifiedBridgeCatalog;
+    resumeSessionId?: string;
+    initialTurnNumber?: number;
+    signal?: AbortSignal;
+  }): Promise<SessionBinding> {
 
     // Start per-binding loopback Hybrid MCP server if enabled
     let mcpServer: HybridMcpServer | undefined;
@@ -1025,12 +1026,15 @@ export class BridgeSessionManager {
         mcpFingerprint: params.classified.fingerprint,
         ...(policyAppend ? { toolPolicyFingerprint: params.classified.fingerprint } : {}),
         deliveredDirectives: new Set<string>(),
-        deferredInjected: [],
         lastActiveAt: Date.now(),
         lastCatalog: params.classified,
         dead: false,
       };
       bindingRef = binding;
+      if (this.shuttingDown) {
+        binding.dead = true;
+        throw new BridgeError("aborted", "Bridge is shutting down");
+      }
       this.bindings.set(params.key, binding);
       return binding;
     } catch (err) {
@@ -1135,15 +1139,3 @@ function extractPiTools(context: Context): Tool[] {
   return context.tools ? [...context.tools] : [];
 }
 
-/** Every message is background notes only: no typed words, no images, no reminders. */
-function isBackgroundNotesOnly(users: readonly UserMessage[]): boolean {
-  return (
-    users.length > 0 &&
-    users.every((user) => {
-      if (Array.isArray(user.content) && user.content.some((part) => part.type !== "text")) {
-        return false;
-      }
-      return isBackgroundNoteText(collectUserText([user]));
-    })
-  );
-}
