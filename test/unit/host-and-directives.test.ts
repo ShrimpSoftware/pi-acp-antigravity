@@ -3,6 +3,7 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { Message, Tool } from "@earendil-works/pi-ai";
 import { buildToolPolicyAppend, classifyHybridTools, detectHostEnvironment } from "../../src/mcp/classifier.js";
+import { isBackgroundNoteText } from "../../src/session/anchor.js";
 import {
   collectUserText,
   extractDirectiveBlocks,
@@ -66,6 +67,24 @@ describe("host environment", () => {
     expect(policy).toContain("/home/u/.omo/agent - not ~/.pi/agent");
     expect(policy).not.toContain("inside the user's Pi coding agent");
     expect(policy).toContain("read a file: pi_read");
+  });
+});
+
+describe("background notes", () => {
+  test("omo memory recalls are background notes", () => {
+    expect(isBackgroundNoteText('<recalled-memory source="[[a.md]]">\nnote\n</recalled-memory>')).toBe(true);
+    expect(
+      isBackgroundNoteText("<recalled-memory>a</recalled-memory>\n\n<recalled-memory>b</recalled-memory>"),
+    ).toBe(true);
+  });
+
+  test("typed text, loop guards and reminders are not, so they still steer", () => {
+    expect(isBackgroundNoteText("actually hard do with carbon")).toBe(false);
+    expect(isBackgroundNoteText("stop <recalled-memory>note</recalled-memory>")).toBe(false);
+    expect(isBackgroundNoteText("<system-reminder> LOOP GUARD - NEAR-IDENTICAL TOOL CALLS </system-reminder>")).toBe(
+      false,
+    );
+    expect(isBackgroundNoteText("   ")).toBe(false);
   });
 });
 

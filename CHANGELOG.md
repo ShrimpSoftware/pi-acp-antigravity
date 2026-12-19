@@ -2,6 +2,12 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.4] - 2026-12-19
+
+### Fixed
+- **A background memory note no longer kills the running turn.** Anything arriving as user content while an Antigravity turn ran was treated as the user steering, and steering cancels the ACP turn because the protocol cannot add to a running one. omo's memory advisor (kibitzer) delivers `<recalled-memory>` notes exactly then, so one note cancelled the whole turn: every native `agy` subagent it had started was stopped, a pending permission (for example a `pi_task` call) was resolved as cancelled, which `agy` reports as "user denied permission", and the model was left to explain a stop nobody asked for. Background notes now wait and are sent with the next prompt; if that prompt fails they are kept for the one after. Text you type, loop guards and reminders still steer, since those must reach the model at once.
+- **Steering that cancels a turn is now logged** (`turn.steering_cancel`, warn level), so a stopped turn can be traced to its cause.
+
 ## [0.2.3] - 2026-12-18
 
 ### Fixed

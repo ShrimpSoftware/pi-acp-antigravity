@@ -5,11 +5,13 @@ import {
   type Model,
   type SimpleStreamOptions,
   type Tool,
+  type UserMessage,
 } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "../tools/pi-compat.js";
 import { AcpClient, type AcpClientHandlers } from "../acp/client.js";
 import { buildAgyAcpArgs, spawnAgyAcpProcess, type ManagedAcpProcess } from "../acp/process.js";
 import type {
+  AcpContentBlock,
   AcpInitializeResult,
   AcpSessionStateResult,
   AcpTierInfo,
@@ -54,6 +56,7 @@ import {
   findLatestAcpSessionIdFromMessages,
   fingerprintMessages,
   highestTurnForAcpSession,
+  isBackgroundNoteText,
 } from "./anchor.js";
 import {
   delegateAuxiliaryStream,
@@ -99,6 +102,9 @@ export interface SessionBinding {
   /** Fingerprints of directives (e.g. `<ultrawork-mode>`) this ACP session has received. */
   deliveredDirectives: Set<string>;
   pendingDirectives?: string[];
+  /** Background notes (omo memory recalls) that arrived mid-turn, sent with the next prompt. */
+  deferredInjected: AcpContentBlock[];
+  pendingDeferredInjected?: AcpContentBlock[];
   lastActiveAt: number;
   anchor?: SessionAnchor;
   lastCatalog?: ClassifiedBridgeCatalog;
@@ -542,8 +548,29 @@ export class BridgeSessionManager {
     }
     if (canContinue && existing) {
       existing.lastActiveAt = Date.now();
-      const steeringBlocks =
+      let steeringBlocks =
         tail.trailingUsers.length > 0 ? mergeUserMessagesToAcpBlocks(tail.trailingUsers) : [];
+      if (steeringBlocks.length > 0 && existing.coordinator.isTurnActive) {
+        if (isBackgroundNotesOnly(tail.trailingUsers)) {
+          // Steering cancels the running ACP turn, which also stops every native agy
+          // subagent and resolves pending permissions as "denied". A background memory
+          // note is not a redirect, so it waits for the next prompt instead. Loop guards
+          // and reminders still steer: the model has to see those now.
+          existing.deferredInjected.push(...steeringBlocks);
+          steeringBlocks = [];
+          this.options.logger.info(
+            "turn.background_note_deferred",
+            "Held a background note that arrived mid-turn for the next prompt instead of cancelling the turn",
+            { sessionKey },
+          );
+        } else {
+          this.options.logger.warn(
+            "turn.steering_cancel",
+            "Mid-turn steering cancels the running Antigravity turn, including any native agy subagents it started",
+            { sessionKey },
+          );
+        }
+      }
       existing.coordinator.continueSlice(writer, tail.toolResults, steeringBlocks, signal);
       this.commitAnchorOnSliceFinish(existing, writer, [...context.messages]);
       return;
@@ -671,6 +698,12 @@ export class BridgeSessionManager {
     const deliveredThisTurn = [...forwardedDirectives, ...carried.map(fingerprintDirective)];
     if (deliveredThisTurn.length > 0) binding.pendingDirectives = deliveredThisTurn;
 
+    if (binding.deferredInjected.length > 0) {
+      const held = binding.deferredInjected.splice(0);
+      promptBlocks.unshift(...held);
+      binding.pendingDeferredInjected = held;
+    }
+
     const refreshedPolicy = this.pendingToolPolicy(binding, classified);
     if (refreshedPolicy) {
       promptBlocks.unshift({ type: "text", text: refreshedPolicy.text });
@@ -769,8 +802,13 @@ export class BridgeSessionManager {
         binding.pendingContextFingerprint = undefined;
         binding.pendingToolPolicyFingerprint = undefined;
         binding.pendingDirectives = undefined;
+        if (binding.pendingDeferredInjected) {
+          binding.deferredInjected.unshift(...binding.pendingDeferredInjected);
+          binding.pendingDeferredInjected = undefined;
+        }
         return;
       }
+      binding.pendingDeferredInjected = undefined;
       if (binding.pendingDirectives) {
         for (const fp of binding.pendingDirectives) binding.deliveredDirectives.add(fp);
         binding.pendingDirectives = undefined;
@@ -987,6 +1025,7 @@ export class BridgeSessionManager {
         mcpFingerprint: params.classified.fingerprint,
         ...(policyAppend ? { toolPolicyFingerprint: params.classified.fingerprint } : {}),
         deliveredDirectives: new Set<string>(),
+        deferredInjected: [],
         lastActiveAt: Date.now(),
         lastCatalog: params.classified,
         dead: false,
@@ -1094,4 +1133,17 @@ function extractPiTools(context: Context): Tool[] {
     // Fallback if caller passed a legacy Context
   }
   return context.tools ? [...context.tools] : [];
+}
+
+/** Every message is background notes only: no typed words, no images, no reminders. */
+function isBackgroundNotesOnly(users: readonly UserMessage[]): boolean {
+  return (
+    users.length > 0 &&
+    users.every((user) => {
+      if (Array.isArray(user.content) && user.content.some((part) => part.type !== "text")) {
+        return false;
+      }
+      return isBackgroundNoteText(collectUserText([user]));
+    })
+  );
 }

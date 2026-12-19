@@ -1828,6 +1828,72 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("30. A memory note injected mid-turn waits for the next prompt instead of cancelling the turn", async () => {
+    const prompts: string[] = [];
+    const release = deferred<void>();
+    let cancelled = false;
+    const { manager } = createHarness(async ({ params, sendUpdate, signal }) => {
+      prompts.push(JSON.stringify(params.prompt));
+      if (prompts.length === 1) {
+        // A long-running native action (in the incident: agy's own subagents).
+        sendUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-1",
+          kind: "execute",
+          title: "Run build",
+          rawInput: { CommandLine: "cargo build" },
+          status: "in_progress",
+        });
+        signal?.addEventListener("abort", () => {
+          cancelled = true;
+          release.resolve();
+        });
+        await release.promise;
+        if (cancelled) return { stopReason: "cancelled" };
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "wave done" } });
+        return { stopReason: "end_turn" };
+      }
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "next answer" } });
+      return { stopReason: "end_turn" };
+    });
+
+    const note =
+      '<recalled-memory source="[[notes/x.md]]">\nKibitzer, a background memory advisor, surfaced this stored note.\n</recalled-memory>';
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "launch the wave", timestamp: 1 }];
+      const first = await manager
+        .stream(model, { messages: [...messages] }, { sessionId: "s-inject" })
+        .result();
+      expect(first.stopReason).toBe("toolUse");
+      messages.push(first);
+
+      // omo delivers the memory note while the Antigravity turn is still running.
+      messages.push({ role: "user", content: note, timestamp: 2 });
+      const pending = manager.stream(model, { messages: [...messages] }, { sessionId: "s-inject" }).result();
+      release.resolve();
+      const second = await pending;
+
+      expect(cancelled).toBe(false);
+      expect(prompts).toHaveLength(1);
+      const secondText = second.content
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+      expect(secondText).toContain("wave done");
+
+      // The held note rides along with the user's next prompt.
+      messages.push(second);
+      messages.push({ role: "user", content: "what next", timestamp: 3 });
+      await manager.stream(model, { messages: [...messages] }, { sessionId: "s-inject" }).result();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("recalled-memory");
+      expect(prompts[1]).toContain("what next");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("22b. With no usable summary model the auxiliary request fails with actionable guidance", async () => {
     const { manager } = createHarness(async () => ({ stopReason: "end_turn" }), {
       compactionModel: "",
