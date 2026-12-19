@@ -17,7 +17,11 @@ import { getAgyCommandCompletions, handleAgyCommand } from "./diagnostics/doctor
 import { BridgeLogger } from "./diagnostics/logger.js";
 import { detectHostEnvironment } from "./mcp/classifier.js";
 import { findLatestAnchorFromEntries } from "./session/anchor.js";
-import { checkCompactionModel, handleBeforeCompact } from "./session/compaction.js";
+import {
+  checkCompactionModel,
+  endedForCompaction,
+  handleBeforeCompact,
+} from "./session/compaction.js";
 import { BridgeSessionManager } from "./session/manager.js";
 import type { MirrorToolDetails } from "./tools/mirror-registry.js";
 import { registerMirrorTools, syncMirrorToolActivation } from "./tools/mirror-tools.js";
@@ -37,6 +41,7 @@ import {
 function isAntigravityModel(model: { provider?: string } | undefined): boolean {
   return model?.provider === PROVIDER_ID;
 }
+
 
 export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
   let latestCtx: ExtensionContext | undefined;
@@ -342,8 +347,12 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     });
   });
 
-  pi.on("agent_end", (_event, ctx) => {
+  pi.on("agent_end", (event, ctx) => {
     latestCtx = ctx;
+    if (endedForCompaction(event)) {
+      manager.pauseTurnsForCompaction();
+      return;
+    }
     manager.abortOrphanedTurns("Pi's agent run ended");
   });
 

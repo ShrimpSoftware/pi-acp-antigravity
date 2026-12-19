@@ -1903,6 +1903,48 @@ describe("Bridge end-to-end integration flows", () => {
     }
   });
 
+  test("31. A host compaction pause at agent_end keeps the turn alive for the resumed run", async () => {
+    let cancelled = false;
+    const subagentsDone = deferred<void>();
+    const { manager } = createHarness(async ({ sendUpdate, signal }) => {
+      signal.addEventListener("abort", () => {
+        cancelled = true;
+      });
+      sendUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "subagents-1",
+        kind: "other",
+        title: "Run invoke_subagent",
+        status: "in_progress",
+      });
+      await subagentsDone.promise;
+      sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "all 4 lanes done" } });
+      return { stopReason: "end_turn" };
+    });
+
+    try {
+      const model = manager.getModels()[0]!;
+      const messages: Message[] = [{ role: "user", content: "run the wave", timestamp: 1 }];
+      const slice = await manager.stream(model, { messages: [...messages] }, { sessionId: "s-pause" }).result();
+      expect(slice.stopReason).toBe("toolUse");
+      messages.push(slice);
+
+      // agent_end for a compaction pause, then the orphan sweep that follows any run end.
+      manager.pauseTurnsForCompaction();
+      expect(manager.abortOrphanedTurns("Pi's agent run ended")).toBe(0);
+      subagentsDone.resolve();
+
+      const resumed = await manager.stream(model, { messages: [...messages] }, { sessionId: "s-pause" }).result();
+      expect(cancelled).toBe(false);
+      expect(resumed.stopReason).toBe("stop");
+      expect(
+        resumed.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
+      ).toContain("all 4 lanes done");
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
   test("22b. With no usable summary model the auxiliary request fails with actionable guidance", async () => {
     const { manager } = createHarness(async () => ({ stopReason: "end_turn" }), {
       compactionModel: "",

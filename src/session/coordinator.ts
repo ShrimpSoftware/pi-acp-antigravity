@@ -106,6 +106,16 @@ function mapToolResultToMcp(
   };
 }
 
+type ToolCallOutboxItem = Extract<OutboxItem, { kind: "tool_call" }>;
+
+/**
+ * senpi stops a run to compact with `CompactionAbortError` as the abort reason and
+ * resumes it afterwards. The class is senpi's, so it is matched by name.
+ */
+export function isCompactionPause(reason: unknown): boolean {
+  return reason instanceof Error && reason.name === "CompactionAbortError";
+}
+
 /** Text-only by construction: see `takesQueuedNotes`. */
 function formatQueuedNotes(notes: readonly AcpContentBlock[]): string {
   const texts = notes.map((block) => (block.type === "text" ? block.text : "")).filter(Boolean);
@@ -155,6 +165,10 @@ export class TurnCoordinator {
    * these wait for the main agent's next Pi tool result, or for the turn to end.
    */
   private readonly queuedNotes: AcpContentBlock[] = [];
+  /** Tool calls handed to the current Pi slice, re-sent if that slice is dropped by a compaction pause. */
+  private sliceToolCalls: ToolCallOutboxItem[] = [];
+  /** Set while the host compacts mid-run; releases the watchdog hold taken for the pause. */
+  private compactionPause?: () => void;
   private promptEpoch = 0;
   private acpSessionId: string;
 
@@ -230,6 +244,7 @@ export class TurnCoordinator {
       return;
     }
 
+    this.endCompactionPause();
     this.turnNumber += 1;
     this.sliceNumber = 1;
     this.turnActive = true;
@@ -263,10 +278,16 @@ export class TurnCoordinator {
     signal?: AbortSignal,
   ): void {
     if (signal?.aborted) {
-      this.abortActiveTurn("Aborted by user");
-      writer.fail(new BridgeError("aborted", "Aborted by user"), true);
+      if (isCompactionPause(signal.reason)) {
+        this.pauseForCompaction();
+        writer.fail(new BridgeError("aborted", "Paused to compact the conversation"), true);
+      } else {
+        this.abortActiveTurn("Aborted by user");
+        writer.fail(new BridgeError("aborted", "Aborted by user"), true);
+      }
       return;
     }
+    this.endCompactionPause();
 
     // 1. Queue mid-turn user content first, so a message that arrives together with a
     //    tool result can ride on that very result.
@@ -536,7 +557,50 @@ export class TurnCoordinator {
   /**
    * Cleanly aborts an in-flight turn across all 4 states without leaking promises or timers.
    */
+  get isPausedForCompaction(): boolean {
+    return this.compactionPause !== undefined;
+  }
+
+  /**
+   * The host stopped its run only to compact the conversation and will resume it. The
+   * ACP turn - and every native agy subagent it started - keeps running; its output
+   * buffers in the outbox until the resumed run continues the turn.
+   */
+  pauseForCompaction(): void {
+    if (!this.turnActive && this.outbox.length === 0 && !this.activeWriter) return;
+    const writer = this.activeWriter;
+    if (writer && !writer.isFinished) {
+      // senpi drops an aborted message, and every tool call in it, from the resumed
+      // context. Calls still waiting on an answer would otherwise wait forever.
+      const unanswered = this.sliceToolCalls.filter(
+        (item) =>
+          this.parkedMcp.has(item.id) ||
+          this.pendingPermissions.has(item.id) ||
+          this.pendingQuestions.has(item.id),
+      );
+      this.outbox.unshift(...unanswered);
+      this.clearBatchTimers();
+      writer.fail(new BridgeError("aborted", "Paused to compact the conversation"), true);
+      this.detachWriter();
+    }
+    if (!this.compactionPause) {
+      // Compacting a long history can outlast the idle window; hold the watchdog on
+      // its busy window so the pause itself never cancels the turn.
+      this.compactionPause = this.watchdog?.hold() ?? (() => undefined);
+      this.options.logger?.info(
+        "turn.compaction_pause",
+        "The host paused its run to compact; the Antigravity turn keeps running",
+      );
+    }
+  }
+
+  private endCompactionPause(): void {
+    this.compactionPause?.();
+    this.compactionPause = undefined;
+  }
+
   abortActiveTurn(reason = "Aborted by user"): void {
+    this.endCompactionPause();
     if (!this.turnActive && !this.activeWriter) return;
     this.aborted = true;
     // The turn is dead: drop any buffered output so the next Pi stream starts
@@ -721,6 +785,7 @@ export class TurnCoordinator {
 
         case "tool_call": {
           writer.toolCall(item.id, item.name, item.args);
+          this.sliceToolCalls.push(item);
           const nextIsQueuedTool = this.outbox[0]?.kind === "tool_call";
           if (item.flushImmediately || (this.options.toolBatchDebounceMs === 0 && !nextIsQueuedTool)) {
             this.flushToolSlice();
@@ -801,9 +866,14 @@ export class TurnCoordinator {
   private attachWriter(writer: PiEventWriter, signal?: AbortSignal): void {
     this.detachWriter();
     this.activeWriter = writer;
+    this.sliceToolCalls = [];
     if (signal) {
       const onAbort = () => {
-        this.abortActiveTurn("Aborted by user");
+        if (isCompactionPause(signal.reason)) {
+          this.pauseForCompaction();
+        } else {
+          this.abortActiveTurn("Aborted by user");
+        }
       };
       signal.addEventListener("abort", onAbort, { once: true });
       this.activeSliceAbortCleanup = () => signal.removeEventListener("abort", onAbort);

@@ -43,6 +43,26 @@ export interface TailExtraction {
  * - Tool continuation slice: `toolResults = [r1, r2, ...]`, `trailingUsers = []`.
  * - Mid-turn steering slice: `toolResults = [r1, ...]`, `trailingUsers = [steerUser]`.
  */
+/**
+ * Recaps the host writes of history it no longer sends verbatim (compaction and branch
+ * summaries). Antigravity keeps the full history server-side, so forwarding one only
+ * repeats what it has - as a message the model would take for the user's.
+ */
+const HOST_SUMMARY_PREFIXES = [
+  "The conversation history before this point was compacted into the following summary:",
+  "The following is a summary of a branch that this conversation came back from:",
+];
+
+function isHostSummary(message: UserMessage): boolean {
+  const content = message.content;
+  const first =
+    typeof content === "string"
+      ? content
+      : content.find((part) => part.type === "text")?.text ?? "";
+  const start = first.trimStart();
+  return HOST_SUMMARY_PREFIXES.some((prefix) => start.startsWith(prefix));
+}
+
 export function extractContextTail(messages: readonly Message[]): TailExtraction {
   let lastAssistantIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -60,7 +80,7 @@ export function extractContextTail(messages: readonly Message[]): TailExtraction
     if (!msg) continue;
     if (msg.role === "toolResult") {
       toolResults.push(msg);
-    } else if (msg.role === "user") {
+    } else if (msg.role === "user" && !isHostSummary(msg)) {
       trailingUsers.push(msg);
     }
   }

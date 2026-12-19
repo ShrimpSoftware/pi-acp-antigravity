@@ -82,6 +82,21 @@ export function toDelegatedOptions(
   return forwarded;
 }
 
+/**
+ * senpi ends a run with an aborted message marked `abortSource: "compaction"` when it
+ * stops only to compact; it resumes the run once the summary is written. Takes Pi's
+ * `agent_end` event.
+ */
+export function endedForCompaction(event: unknown): boolean {
+  const messages = (event as { messages?: unknown } | undefined)?.messages;
+  if (!Array.isArray(messages)) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as { role?: unknown; abortSource?: unknown } | undefined;
+    if (message?.role === "assistant") return message.abortSource === "compaction";
+  }
+  return false;
+}
+
 export function parseModelRef(ref: string): { provider: string; modelId: string } | undefined {
   const slash = ref.indexOf("/");
   if (slash <= 0 || slash === ref.length - 1) return undefined;

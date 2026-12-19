@@ -2,6 +2,12 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.6] - 2026-12-19
+
+### Fixed
+- **Compacting mid-run no longer kills the running turn and its subagents.** omo compacts a long run by stopping it with `CompactionAbortError` and resuming it once the summary is written. The bridge read that stop as the run ending - through its `agent_end` hook and through each slice's abort signal - and cancelled the Antigravity turn, stopping every native `agy` subagent it had started. A compaction pause is now recognised (the abort reason, or the aborted message's `abortSource: "compaction"`): the turn keeps running, its output buffers, and the resumed run continues it. The stall watchdog is held on its busy window during the pause so a long compaction cannot end the turn either. Because omo drops the aborted message from the resumed context, a Pi tool call or permission prompt still waiting in it is offered again. Escape and other aborts still cancel as before.
+- **Compaction and branch summaries are no longer forwarded to Antigravity.** When a compaction kept no assistant message, omo's summary was sent on as if the user had written it, although Antigravity keeps the full history itself.
+
 ## [0.2.5] - 2026-12-19
 
 ### Fixed

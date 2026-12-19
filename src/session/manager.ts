@@ -453,6 +453,8 @@ export class BridgeSessionManager {
     let aborted = 0;
     for (const binding of this.bindings.values()) {
       if (binding.dead || !binding.coordinator.hasPendingContinuation) continue;
+      // A run stopped only to compact is resumed by the host; its turn is not orphaned.
+      if (binding.coordinator.isPausedForCompaction) continue;
       binding.coordinator.abortActiveTurn(reason);
       aborted += 1;
     }
@@ -463,6 +465,14 @@ export class BridgeSessionManager {
       );
     }
     return aborted;
+  }
+
+  /** The host stopped its run to compact and will resume it: keep every open turn alive. */
+  pauseTurnsForCompaction(): void {
+    for (const binding of this.bindings.values()) {
+      if (binding.dead || !binding.coordinator.hasPendingContinuation) continue;
+      binding.coordinator.pauseForCompaction();
+    }
   }
 
   async dropBinding(key: string): Promise<void> {

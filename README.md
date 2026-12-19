@@ -193,7 +193,8 @@ Pi compacts long sessions by asking a model to summarize older turns. Antigravit
 - **How a summary request is recognised:** omo (any senpi-based host) marks every interactive turn `streamKind: "main"` and never marks a summary, so a request without it goes to your compaction model. Upstream Pi never sets `streamKind`; there a request whose session id differs from the session's own is treated as a summary.
 - **How the summary is written:** the request goes to your chosen model through its own Pi provider with request-time authentication, so subscription-backed logins work exactly as they do elsewhere in Pi and no API-key route is forced. The host's request options travel with it unchanged (session id, cache retention, payload hooks), so providers that route on the session, such as opencode, accept it. Only Antigravity's own auth is removed, `maxTokens` is capped at the summary model's limit, and `reasoning` is dropped if that model has none. This also covers the summary paths that never announce themselves (branch summaries, overflow recovery).
 - **If the summary fails:** compaction is cancelled and your context is left unchanged. It never falls back to Antigravity or to a lossy checkpoint.
-- **Session continuity:** after compaction the same Antigravity session continues. Only new user input is sent, and the compacted history is never replayed.
+- **Session continuity:** after compaction the same Antigravity session continues. Only new user input is sent; the compacted history and the summary itself are never replayed.
+- **Compacting mid-run:** when omo pauses a running turn to compact, the Antigravity turn and any native `agy` subagents keep working, and the resumed run picks up their output. A Pi tool call or permission prompt that was waiting when the pause hit is offered again.
 
 The setting only applies while an Antigravity model is active; with any other model the bridge steps aside entirely and Pi compacts as usual.
 
