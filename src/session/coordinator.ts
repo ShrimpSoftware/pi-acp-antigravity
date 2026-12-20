@@ -78,6 +78,18 @@ export interface TurnCoordinatorOptions {
   onTurnSettled?: (turnNumber: number) => void;
   /** Highest turn already present in the transcript for this ACP session. */
   initialTurnNumber?: number;
+  /**
+   * Answers a permission request or question without a Pi tool card, using the same
+   * rules as the card. Used when no Pi slice is attached: Pi is then running the
+   * turn's tool cards, often a native command still awaiting this very answer, so a
+   * card queued for the next slice would never be shown.
+   */
+  resolveInteraction?: InteractionResolver;
+}
+
+export interface InteractionResolver {
+  permission(params: AcpRequestPermissionParams): Promise<AcpRequestPermissionResult>;
+  question(params: AcpCreateElicitationParams): Promise<AcpCreateElicitationResult>;
 }
 
 function mapToolResultToMcp(
@@ -505,6 +517,17 @@ export class TurnCoordinator {
     if (!this.turnActive || this.aborted) {
       return Promise.resolve({ outcome: { outcome: "cancelled" } });
     }
+    const direct = this.options.resolveInteraction;
+    if (direct && !this.activeWriter) {
+      this.options.logger?.info(
+        "turn.permission_direct",
+        "Answered a permission request directly: no Pi slice was attached to show it",
+        { title: params.toolCall.title },
+      );
+      return this.whileHoldingWatchdog(direct.permission(params)).catch(
+        (): AcpRequestPermissionResult => ({ outcome: { outcome: "cancelled" } }),
+      );
+    }
     const id = `agy_perm_${crypto.randomUUID().slice(0, 12)}`;
     return new Promise<AcpRequestPermissionResult>((resolve) => {
       const releaseWatchdog = this.watchdog?.hold() ?? (() => undefined);
@@ -540,6 +563,12 @@ export class TurnCoordinator {
   ): Promise<AcpCreateElicitationResult> {
     if (!this.turnActive || this.aborted) {
       return Promise.resolve({ action: "cancel" });
+    }
+    const direct = this.options.resolveInteraction;
+    if (direct && !this.activeWriter) {
+      return this.whileHoldingWatchdog(direct.question(params)).catch(
+        (): AcpCreateElicitationResult => ({ action: "cancel" }),
+      );
     }
     const id = `agy_ask_${crypto.randomUUID().slice(0, 12)}`;
     return new Promise<AcpCreateElicitationResult>((resolve) => {
@@ -605,6 +634,11 @@ export class TurnCoordinator {
         "The host paused its run to compact; the Antigravity turn keeps running",
       );
     }
+  }
+
+  private whileHoldingWatchdog<T>(work: Promise<T>): Promise<T> {
+    const release = this.watchdog?.hold() ?? (() => undefined);
+    return work.finally(release);
   }
 
   private endCompactionPause(): void {

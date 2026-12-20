@@ -2,6 +2,11 @@
 
 All notable changes to `pi-acp-antigravity` are documented in this file.
 
+## [0.2.8] - 2026-12-21
+
+### Fixed
+- **A command Antigravity runs outside its sandbox no longer hangs forever waiting for approval.** When Antigravity starts one of its own commands it shows an `agy_bash` card, and Pi then waits on that card until the command finishes. For heavier commands - builds, test suites, device installs, flagged `BypassSandbox` - Antigravity's own safety check asks for permission *after* the card is shown. The bridge queued that permission card for Pi's next reply, which could not start until the command card finished, which could not finish until permission was answered. Nothing ran, nobody was asked, and the turn sat `pending` until the 2-hour watchdog limit. A permission request or question that arrives while no Pi reply is in progress is now answered directly, with the same rules a card uses: `auto` mode approves after your project deny rules, a UI prompts you, and headless follows `headlessPermissionPolicy`.
+
 ## [0.2.7] - 2026-12-20
 
 ### Fixed

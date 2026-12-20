@@ -60,7 +60,7 @@ import {
   delegateAuxiliaryStream,
   type CompactionModelRegistry,
 } from "./compaction.js";
-import { TurnCoordinator } from "./coordinator.js";
+import { TurnCoordinator, type InteractionResolver } from "./coordinator.js";
 import { evaluateStreamPolicy, type StreamKind } from "./policy.js";
 
 export interface AcpTransportFactoryResult {
@@ -121,6 +121,8 @@ export interface BridgeSessionManagerOptions {
   getHostSessionId?: () => string | undefined;
   /** The host stamps interactive turns `streamKind: "main"`, so one without it is auxiliary. */
   hostMarksMainTurns?: boolean;
+  /** Answers permissions and questions when no Pi slice is attached to show a card. */
+  resolveInteraction?: InteractionResolver;
 }
 
 function defaultTransportFactory(options: {
@@ -1015,6 +1017,7 @@ export class BridgeSessionManager {
         toolBatchMaxMs: this.activeConfig.toolBatchMaxMs,
         watchdogIdleMs: this.activeConfig.watchdogIdleMs,
         watchdogBusyMs: this.activeConfig.watchdogBusyMs,
+        ...(this.options.resolveInteraction ? { resolveInteraction: this.options.resolveInteraction } : {}),
         onUsageUpdate: (_used, size) => {
           if (typeof size === "number" && size > 0 && bindingRef) {
             this.contextWindowByModel.set(bindingRef.modelId, size);

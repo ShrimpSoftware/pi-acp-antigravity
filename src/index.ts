@@ -14,6 +14,7 @@ import { terminateAllAgyProcesses } from "./acp/process.js";
 import { formatCompactQuotaStatus } from "./catalog/quota.js";
 import { loadConfig, saveConfigOption } from "./config.js";
 import { getAgyCommandCompletions, handleAgyCommand } from "./diagnostics/doctor.js";
+import type { AcpCreateElicitationResult, AcpRequestPermissionResult } from "./acp/protocol.js";
 import { BridgeLogger } from "./diagnostics/logger.js";
 import { detectHostEnvironment } from "./mcp/classifier.js";
 import { findLatestAnchorFromEntries } from "./session/anchor.js";
@@ -58,6 +59,19 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
     getWorkingDirectory: () => latestCtx?.cwd ?? process.cwd(),
     getModelRegistry: () => latestCtx?.modelRegistry,
     hostMarksMainTurns: detectHostEnvironment().marksMainTurns,
+    resolveInteraction: {
+      permission: (params): Promise<AcpRequestPermissionResult> =>
+        resolvePermissionRequest(
+          params,
+          latestCtx,
+          manager.config.headlessPermissionPolicy,
+          undefined,
+          latestCtx?.cwd,
+          manager.mode,
+        ),
+      question: (params): Promise<AcpCreateElicitationResult> =>
+        resolveElicitationRequest(params, latestCtx),
+    },
     getHostSessionId: () => {
       try {
         const sm = latestCtx?.sessionManager as { getSessionId?: () => unknown } | undefined;
